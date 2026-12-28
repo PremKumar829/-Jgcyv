@@ -1,0 +1,6 @@
+{
+  "name": "TaskDesk",
+  "description": "Telegram-style micro-task rewards bot prototype with sandboxed verification, ₹5 wallet ledger, payment webhook abstraction, and admin console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

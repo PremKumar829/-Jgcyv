@@ -1,0 +1,385 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'devikhusbu862@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isShortString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // --- Entity Validation Blueprints (safe for both create and update) ---
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['uid', 'email', 'addedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'addedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && isShortString(data.email, 3, 200)
+        && isShortString(data.addedBy, 1, 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'language', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'language', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isShortString(data.displayName, 1, 100)
+        && isShortString(data.email, 3, 200)
+        && data.language in ['en', 'hi']
+        && data.role in ['worker', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll([
+          'title', 'description', 'category', 'rewardAmount',
+          'verificationMode', 'expirySeconds', 'maxClaims',
+          'claimedCount', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'description', 'category', 'rewardAmount',
+          'verificationMode', 'expirySeconds', 'maxClaims',
+          'claimedCount', 'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isShortString(data.title, 3, 120)
+        && isShortString(data.description, 5, 600)
+        && isShortString(data.category, 2, 40)
+        && data.rewardAmount is number && data.rewardAmount > 0 && data.rewardAmount <= 500
+        && data.verificationMode in ['sandbox_otp', 'signed_link']
+        && data.expirySeconds is number && data.expirySeconds >= 60 && data.expirySeconds <= 1800
+        && data.maxClaims is number && data.maxClaims >= 1 && data.maxClaims <= 10000
+        && data.claimedCount is number && data.claimedCount >= 0 && data.claimedCount <= data.maxClaims
+        && data.status in ['active', 'paused']
+        && isShortString(data.createdBy, 1, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubmission(data) {
+      return data.keys().hasAll([
+          'taskId', 'taskTitle', 'userId', 'userEmail', 'userName',
+          'rewardAmount', 'queuePosition', 'verificationMode',
+          'verificationRef', 'verificationProof', 'status',
+          'reviewNote', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'taskId', 'taskTitle', 'userId', 'userEmail', 'userName',
+          'rewardAmount', 'queuePosition', 'verificationMode',
+          'verificationRef', 'verificationProof', 'status',
+          'reviewNote', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.taskId)
+        && isShortString(data.taskTitle, 1, 120)
+        && isValidId(data.userId)
+        && isShortString(data.userEmail, 3, 200)
+        && isShortString(data.userName, 1, 100)
+        && data.rewardAmount is number && data.rewardAmount > 0 && data.rewardAmount <= 500
+        && data.queuePosition is number && data.queuePosition >= 1 && data.queuePosition <= 100000
+        && data.verificationMode in ['sandbox_otp', 'signed_link']
+        && isShortString(data.verificationRef, 1, 128)
+        && data.verificationProof is string && data.verificationProof.size() <= 256
+        && data.status in ['claimed', 'submitted', 'expired', 'approved', 'rejected']
+        && data.reviewNote is string && data.reviewNote.size() <= 300
+        && data.expiresAtMs is number && data.expiresAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll([
+          'userId', 'type', 'amount', 'currency',
+          'referenceId', 'idempotencyKey', 'description', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'type', 'amount', 'currency',
+          'referenceId', 'idempotencyKey', 'description', 'status', 'createdAt'
+        ])
+        && isValidId(data.userId)
+        && data.type in ['task_reward', 'payout_debit', 'adjustment']
+        && data.amount is number && data.amount > 0 && data.amount <= 100000
+        && data.currency == 'INR'
+        && isShortString(data.referenceId, 1, 128)
+        && isShortString(data.idempotencyKey, 4, 128)
+        && isShortString(data.description, 1, 240)
+        && data.status in ['credited', 'settled']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWithdrawal(data) {
+      return data.keys().hasAll([
+          'userId', 'userEmail', 'userName', 'amount', 'method',
+          'payoutHandle', 'idempotencyKey', 'providerRef',
+          'status', 'reviewNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'userEmail', 'userName', 'amount', 'method',
+          'payoutHandle', 'idempotencyKey', 'providerRef',
+          'status', 'reviewNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && isShortString(data.userEmail, 3, 200)
+        && isShortString(data.userName, 1, 100)
+        && data.amount is number && data.amount >= 5 && data.amount <= 50000
+        && data.method in ['upi', 'bank_sandbox']
+        && isShortString(data.payoutHandle, 3, 120)
+        && isShortString(data.idempotencyKey, 6, 128)
+        && data.providerRef is string && data.providerRef.size() <= 128
+        && data.status in ['pending', 'approved', 'paid', 'rejected']
+        && data.reviewNote is string && data.reviewNote.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt'
+        ])
+        && isShortString(data.actorUid, 1, 128)
+        && isShortString(data.actorEmail, 3, 200)
+        && isShortString(data.action, 2, 80)
+        && isShortString(data.entityType, 2, 40)
+        && isShortString(data.entityId, 1, 128)
+        && isShortString(data.summary, 2, 300)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSetting(data) {
+      return data.keys().hasAll([
+          'defaultRewardAmount', 'minWithdrawalAmount', 'defaultExpirySeconds',
+          'supportContact', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'defaultRewardAmount', 'minWithdrawalAmount', 'defaultExpirySeconds',
+          'supportContact', 'updatedAt', 'updatedBy'
+        ])
+        && data.defaultRewardAmount is number && data.defaultRewardAmount > 0 && data.defaultRewardAmount <= 500
+        && data.minWithdrawalAmount is number && data.minWithdrawalAmount >= 5 && data.minWithdrawalAmount <= 5000
+        && data.defaultExpirySeconds is number && data.defaultExpirySeconds >= 60 && data.defaultExpirySeconds <= 1800
+        && isShortString(data.supportContact, 3, 160)
+        && data.updatedAt is timestamp
+        && isShortString(data.updatedBy, 1, 128);
+    }
+
+    // --- Collection Rules ---
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(adminUid)
+        && isValidAdmin(incoming())
+        && incoming().uid == adminUid
+        && incoming().addedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(adminUid) && isAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().role == 'worker'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'role', 'updatedAt'])) ||
+          (isVerified() && isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && (existing().status == 'active' || isAdmin());
+      allow list: if resource.data.status == 'active' || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(taskId)
+        && isValidTask(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().claimedCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId)
+        && isVerified()
+        && isValidTask(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'category', 'rewardAmount',
+            'verificationMode', 'expirySeconds', 'maxClaims', 'claimedCount', 'status', 'updatedAt'
+          ])) ||
+          (existing().status == 'active'
+            && incoming().claimedCount == existing().claimedCount + 1
+            && incoming().claimedCount <= existing().maxClaims
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimedCount', 'updatedAt']))
+        );
+      allow delete: if isValidId(taskId) && isAdmin();
+    }
+
+    match /submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(submissionId)
+        && isValidSubmission(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().userEmail == request.auth.token.email
+        && incoming().status == 'claimed'
+        && incoming().verificationProof == ''
+        && incoming().reviewNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/tasks/$(incoming().taskId))
+        && get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.status == 'active'
+        && incoming().rewardAmount == get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.rewardAmount
+        && incoming().verificationMode == get(/databases/$(database)/documents/tasks/$(incoming().taskId)).data.verificationMode;
+      allow update: if isValidId(submissionId)
+        && isVerified()
+        && isValidSubmission(incoming())
+        && incoming().taskId == existing().taskId
+        && incoming().userId == existing().userId
+        && incoming().userEmail == existing().userEmail
+        && incoming().rewardAmount == existing().rewardAmount
+        && incoming().queuePosition == existing().queuePosition
+        && incoming().verificationMode == existing().verificationMode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewNote', 'updatedAt'])) ||
+          (isOwner(existing().userId)
+            && !(existing().status in ['approved', 'rejected'])
+            && (
+              (existing().status == 'claimed'
+                && incoming().status == 'submitted'
+                && incoming().verificationProof.size() >= 4
+                && incoming().diff(existing()).affectedKeys().hasOnly(['verificationProof', 'status', 'updatedAt'])) ||
+              (existing().status == 'claimed'
+                && incoming().status == 'expired'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+              (existing().status == 'expired'
+                && incoming().status == 'claimed'
+                && incoming().verificationProof == ''
+                && incoming().expiresAtMs > existing().expiresAtMs
+                && incoming().diff(existing()).affectedKeys().hasOnly(['verificationRef', 'verificationProof', 'status', 'expiresAtMs', 'updatedAt']))
+            ))
+        );
+      allow delete: if isValidId(submissionId) && isAdmin();
+    }
+
+    match /ledger/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(entryId)
+        && isValidLedgerEntry(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /withdrawals/{withdrawalId} {
+      allow get: if isValidId(withdrawalId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(withdrawalId)
+        && isValidWithdrawal(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().userEmail == request.auth.token.email
+        && incoming().status == 'pending'
+        && incoming().providerRef == ''
+        && incoming().reviewNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(withdrawalId)
+        && isAdmin()
+        && isValidWithdrawal(incoming())
+        && incoming().userId == existing().userId
+        && incoming().userEmail == existing().userEmail
+        && incoming().amount == existing().amount
+        && incoming().method == existing().method
+        && incoming().payoutHandle == existing().payoutHandle
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'providerRef', 'reviewNote', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().actorEmail == request.auth.token.email
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'platform' && isSignedIn();
+      allow list: if false;
+      allow create, update: if isValidId(settingId)
+        && settingId == 'platform'
+        && isAdmin()
+        && isValidSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}
