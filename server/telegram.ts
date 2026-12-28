@@ -89,7 +89,14 @@ export async function sendBackupDocumentToGroup(
 
 export interface TelegramInlineButton {
   text: string;
-  url: string;
+  url?: string;
+  callback_data?: string;
+}
+
+export interface TelegramSendOptions {
+  inlineKeyboard?: TelegramInlineButton[][];
+  replyKeyboard?: string[][];
+  removeKeyboard?: boolean;
 }
 
 export function getPublicAppUrl(): string | null {
@@ -109,10 +116,55 @@ export function getPublicAppUrl(): string | null {
   return null;
 }
 
+function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Record<string, string>>> {
+  return rows
+    .map((row) =>
+      row
+        .map((btn): Record<string, string> | null => {
+          const text = btn.text.slice(0, 64);
+          if (btn.callback_data) {
+            return { text, callback_data: btn.callback_data.slice(0, 64) };
+          }
+          if (btn.url) {
+            try {
+              const parsed = new URL(btn.url);
+              if (parsed.protocol === 'https:') {
+                return { text, url: btn.url };
+              }
+            } catch {
+              return null;
+            }
+          }
+          return null;
+        })
+        .filter((item): item is Record<string, string> => item !== null),
+    )
+    .filter((row) => row.length > 0);
+}
+
+function buildReplyMarkup(options?: TelegramSendOptions): Record<string, unknown> | undefined {
+  if (!options) return undefined;
+  if (options.inlineKeyboard && options.inlineKeyboard.length > 0) {
+    const safeRows = sanitizeInlineKeyboard(options.inlineKeyboard);
+    if (safeRows.length > 0) return { inline_keyboard: safeRows };
+  }
+  if (options.replyKeyboard && options.replyKeyboard.length > 0) {
+    return {
+      keyboard: options.replyKeyboard.map((row) => row.map((label) => ({ text: label.slice(0, 48) }))),
+      resize_keyboard: true,
+      is_persistent: true,
+    };
+  }
+  if (options.removeKeyboard) {
+    return { remove_keyboard: true };
+  }
+  return undefined;
+}
+
 export async function sendChatMessage(
   chatId: number | string,
   text: string,
-  buttons?: TelegramInlineButton[],
+  options?: TelegramSendOptions,
 ): Promise<boolean> {
   const { botToken } = getTelegramEnv();
   const safeChatId = String(chatId).trim();
@@ -121,22 +173,12 @@ export async function sendChatMessage(
   const payload: Record<string, unknown> = {
     chat_id: safeChatId,
     text: text.slice(0, 3500),
+    disable_web_page_preview: true,
   };
 
-  if (buttons && buttons.length > 0) {
-    const safeButtons = buttons
-      .filter((btn) => {
-        try {
-          const parsed = new URL(btn.url);
-          return parsed.protocol === 'https:';
-        } catch {
-          return false;
-        }
-      })
-      .map((btn) => ({ text: btn.text.slice(0, 64), url: btn.url }));
-    if (safeButtons.length > 0) {
-      payload.reply_markup = { inline_keyboard: [safeButtons] };
-    }
+  const replyMarkup = buildReplyMarkup(options);
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
   }
 
   try {
@@ -151,8 +193,61 @@ export async function sendChatMessage(
   }
 }
 
-export async function sendGroupMessage(text: string): Promise<void> {
+export async function editChatMessage(
+  chatId: number | string,
+  messageId: number,
+  text: string,
+  inlineKeyboard?: TelegramInlineButton[][],
+): Promise<boolean> {
+  const { botToken } = getTelegramEnv();
+  const safeChatId = String(chatId).trim();
+  if (!botToken || !/^-?\d+$/.test(safeChatId) || !Number.isInteger(messageId)) return false;
+
+  const payload: Record<string, unknown> = {
+    chat_id: safeChatId,
+    message_id: messageId,
+    text: text.slice(0, 3500),
+    disable_web_page_preview: true,
+  };
+
+  if (inlineKeyboard && inlineKeyboard.length > 0) {
+    const safeRows = sanitizeInlineKeyboard(inlineKeyboard);
+    if (safeRows.length > 0) {
+      payload.reply_markup = { inline_keyboard: safeRows };
+    }
+  }
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/editMessageText`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+  const { botToken } = getTelegramEnv();
+  if (!botToken || !callbackQueryId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/answerCallbackQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        callback_query_id: callbackQueryId.slice(0, 128),
+        ...(text ? { text: text.slice(0, 180) } : {}),
+      }),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function sendGroupMessage(text: string, options?: TelegramSendOptions): Promise<void> {
   const { groupId } = getTelegramEnv();
   if (!groupId) return;
-  await sendChatMessage(groupId, text);
+  await sendChatMessage(groupId, text, options);
 }
