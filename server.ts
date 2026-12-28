@@ -22,9 +22,11 @@ import {
   type ProcessWebhookPayload,
 } from './server/payments.ts';
 import {
+  getPublicAppUrl,
   getTelegramStatus,
   isAuthorizedTelegramAdmin,
   sendBackupDocumentToGroup,
+  sendChatMessage,
   sendGroupMessage,
   verifyTelegramWebhookSecret,
 } from './server/telegram.ts';
@@ -414,42 +416,140 @@ app.post('/api/telegram/webhook', webhookLimiter, async (req, res) => {
   const text: string = typeof message?.text === 'string' ? message.text.trim() : '';
   const fromId = message?.from?.id;
   const chatId = message?.chat?.id;
+  const chatType: string = typeof message?.chat?.type === 'string' ? message.chat.type : '';
 
-  if (!text.startsWith('/') || fromId === undefined || chatId === undefined) {
+  if (
+    !text.startsWith('/') ||
+    fromId === undefined ||
+    chatId === undefined ||
+    !/^-?\d+$/.test(String(chatId)) ||
+    !/^\d+$/.test(String(fromId))
+  ) {
     res.json({ ok: true });
     return;
   }
 
-  if (!isAuthorizedTelegramAdmin(fromId, chatId)) {
-    res.status(403).json({ error: 'Unauthorized Telegram user or chat.' });
+  const cmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
+  const isAdminInGroup = isAuthorizedTelegramAdmin(fromId, chatId);
+  const appUrl = getPublicAppUrl();
+  const openButton = appUrl ? [{ text: 'Open TaskDesk', url: appUrl }] : undefined;
+
+  if (cmd === '/start' || cmd === '/help') {
+    if (isAdminInGroup) {
+      await sendGroupMessage(
+        'TaskDesk Admin Group Commands:\n/stats — Show latest backup counts\n/backup — Instructions to trigger full JSON backup\n/restore — How to recover full data after a crash\n/admins — Show configured admin count\n\nUser commands: /task, /status, /wallet, /profile',
+      );
+    } else {
+      const linkNote = appUrl ? `\n\nOpen: ${appUrl}` : '';
+      await sendChatMessage(
+        chatId,
+        [
+          'Welcome to TaskDesk!',
+          'Use the web app to claim micro-tasks, track countdown timers, verify sandbox OTPs, and manage your ₹5 task rewards & UPI wallet.',
+          '',
+          'Commands:',
+          '/task — View & claim available micro-tasks',
+          '/status — Check active task status & timer',
+          '/wallet — View balance & UPI withdrawal requests',
+          '/profile — View member UID & language settings',
+          '/help — Show this command menu',
+        ].join('\n') + linkNote,
+        openButton,
+      );
+    }
+    res.json({ ok: true });
     return;
   }
 
-  const cmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
-  if (cmd === '/help' || cmd === '/start') {
-    await sendGroupMessage(
-      'TaskDesk Admin Group Commands:\n/stats — Show latest backup counts\n/backup — Instructions to trigger full JSON backup\n/restore — How to recover full data after a crash\n/admins — Show configured admin count',
+  if (cmd === '/task' || cmd === '/claim') {
+    await sendChatMessage(
+      chatId,
+      appUrl
+        ? `Open TaskDesk → Bot tab → tap "Claim Task" to accept an available internal micro-task (₹5 reward on approval).\n\n${appUrl}`
+        : 'Open TaskDesk → Bot tab → tap "Claim Task" to accept an available internal micro-task (₹5 reward on approval).',
+      openButton,
     );
-  } else if (cmd === '/stats') {
-    if (!latestServerBackupMeta) {
-      await sendGroupMessage('No backup snapshot recorded on this server boot yet. Run "Send Backup to Group" from Admin Panel -> Backup & Recovery.');
-    } else {
-      const c = latestServerBackupMeta.counts;
+    res.json({ ok: true });
+    return;
+  }
+
+  if (cmd === '/status') {
+    await sendChatMessage(
+      chatId,
+      appUrl
+        ? `Check your live task queue position, countdown timer, and approval status inside TaskDesk → Bot tab → Status.\n\n${appUrl}`
+        : 'Check your live task queue position, countdown timer, and approval status inside TaskDesk → Bot tab → Status.',
+      openButton,
+    );
+    res.json({ ok: true });
+    return;
+  }
+
+  if (cmd === '/wallet') {
+    await sendChatMessage(
+      chatId,
+      appUrl
+        ? `View pending vs. approved INR balance, immutable ledger history, and UPI payout requests inside TaskDesk → Wallet.\n\n${appUrl}`
+        : 'View pending vs. approved INR balance, immutable ledger history, and UPI payout requests inside TaskDesk → Wallet.',
+      openButton,
+    );
+    res.json({ ok: true });
+    return;
+  }
+
+  if (cmd === '/profile') {
+    await sendChatMessage(
+      chatId,
+      appUrl
+        ? `Sign in on TaskDesk → Bot tab → Profile to view your Member UID and switch between English & Hinglish.\n\n${appUrl}`
+        : 'Sign in on TaskDesk → Bot tab → Profile to view your Member UID and switch between English & Hinglish.',
+      openButton,
+    );
+    res.json({ ok: true });
+    return;
+  }
+
+  // Admin backup & recovery commands strictly restricted to authorized admins inside TELEGRAM_BACKUP_GROUP_ID
+  if (cmd === '/stats' || cmd === '/backup' || cmd === '/restore' || cmd === '/admins') {
+    if (!isAdminInGroup) {
+      if (chatType === 'private') {
+        await sendChatMessage(chatId, 'This admin command only works inside the authorized private backup group.');
+      }
+      res.json({ ok: true });
+      return;
+    }
+
+    if (cmd === '/stats') {
+      if (!latestServerBackupMeta) {
+        await sendGroupMessage('No backup snapshot recorded on this server boot yet. Run "Send Backup to Group" from Admin Panel -> Backup & Recovery.');
+      } else {
+        const c = latestServerBackupMeta.counts;
+        await sendGroupMessage(
+          `Latest Snapshot (${latestServerBackupMeta.exportedAt}):\nTasks: ${c.tasks ?? 0}\nSubmissions: ${c.submissions ?? 0}\nLedger: ${c.ledger ?? 0}\nWithdrawals: ${c.withdrawals ?? 0}\nAdmins: ${c.admins ?? 0}`,
+        );
+      }
+    } else if (cmd === '/backup') {
       await sendGroupMessage(
-        `Latest Snapshot (${latestServerBackupMeta.exportedAt}):\nTasks: ${c.tasks ?? 0}\nSubmissions: ${c.submissions ?? 0}\nLedger: ${c.ledger ?? 0}\nWithdrawals: ${c.withdrawals ?? 0}\nAdmins: ${c.admins ?? 0}`,
+        'To save a fresh full snapshot to this group, open Admin Panel -> Backup & Recovery -> Send Backup to Group (or Download JSON).',
+      );
+    } else if (cmd === '/restore') {
+      await sendGroupMessage(
+        'Crash Recovery: Download the latest taskdesk-backup-*.json file from this group, open Admin Panel -> Backup & Recovery -> Restore from JSON, preview counts, and click Confirm Restore.',
+      );
+    } else if (cmd === '/admins') {
+      await sendGroupMessage(
+        `Configured server admin emails: ${ADMIN_EMAIL_ALLOWLIST.size}. Manage multiple Firestore admins inside Admin Panel -> Admins.`,
       );
     }
-  } else if (cmd === '/backup') {
-    await sendGroupMessage(
-      'To save a fresh full snapshot to this group, open Admin Panel -> Backup & Recovery -> Send Backup to Group (or Download JSON).',
-    );
-  } else if (cmd === '/restore') {
-    await sendGroupMessage(
-      'Crash Recovery: Download the latest taskdesk-backup-*.json file from this group, open Admin Panel -> Backup & Recovery -> Restore from JSON, preview counts, and click Confirm Restore.',
-    );
-  } else if (cmd === '/admins') {
-    await sendGroupMessage(
-      `Configured server admin emails: ${ADMIN_EMAIL_ALLOWLIST.size}. Manage multiple Firestore admins inside Admin Panel -> Admins.`,
+    res.json({ ok: true });
+    return;
+  }
+
+  if (chatType === 'private') {
+    await sendChatMessage(
+      chatId,
+      'Unknown command. Send /help to see available TaskDesk commands.',
+      openButton,
     );
   }
 
@@ -469,6 +569,7 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 
 async function startServer() {
   const httpServer = http.createServer(app);
+  let viteServer: { close: () => Promise<void> } | null = null;
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -477,10 +578,12 @@ async function startServer() {
         middlewareMode: true,
         allowedHosts: true,
         hmr: false,
+        ws: false,
         watch: process.env.DISABLE_HMR === 'true' ? null : {},
       },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
@@ -500,8 +603,15 @@ async function startServer() {
   });
 
   const shutdown = () => {
-    httpServer.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
+    const finish = () => process.exit(0);
+    setTimeout(finish, 2000).unref();
+    httpServer.close(() => {
+      if (viteServer) {
+        viteServer.close().finally(finish);
+      } else {
+        finish();
+      }
+    });
   };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);

@@ -87,19 +87,72 @@ export async function sendBackupDocumentToGroup(
   }
 }
 
-export async function sendGroupMessage(text: string): Promise<void> {
-  const { botToken, groupId } = getTelegramEnv();
-  if (!botToken || !groupId) return;
+export interface TelegramInlineButton {
+  text: string;
+  url: string;
+}
+
+export function getPublicAppUrl(): string | null {
+  const candidates = [process.env.APP_URL, process.env.RENDER_EXTERNAL_URL];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && parsed.hostname === 'localhost')) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+  return null;
+}
+
+export async function sendChatMessage(
+  chatId: number | string,
+  text: string,
+  buttons?: TelegramInlineButton[],
+): Promise<boolean> {
+  const { botToken } = getTelegramEnv();
+  const safeChatId = String(chatId).trim();
+  if (!botToken || !/^-?\d+$/.test(safeChatId)) return false;
+
+  const payload: Record<string, unknown> = {
+    chat_id: safeChatId,
+    text: text.slice(0, 3500),
+  };
+
+  if (buttons && buttons.length > 0) {
+    const safeButtons = buttons
+      .filter((btn) => {
+        try {
+          const parsed = new URL(btn.url);
+          return parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      })
+      .map((btn) => ({ text: btn.text.slice(0, 64), url: btn.url }));
+    if (safeButtons.length > 0) {
+      payload.reply_markup = { inline_keyboard: [safeButtons] };
+    }
+  }
+
   try {
-    await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: groupId,
-        text: text.slice(0, 3500),
-      }),
+      body: JSON.stringify(payload),
     });
+    return res.ok;
   } catch {
-    // Non-fatal notification failure
+    return false;
   }
+}
+
+export async function sendGroupMessage(text: string): Promise<void> {
+  const { groupId } = getTelegramEnv();
+  if (!groupId) return;
+  await sendChatMessage(groupId, text);
 }
