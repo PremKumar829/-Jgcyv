@@ -1287,6 +1287,49 @@ export async function handleTelegramWebhookUpdate(
         await sendChatMessage(chatId as number, trigger.reply);
         return;
       }
+
+      // Built-in group game keyword detector (e.g. "ludo play", "play ludo", "carrom", "quiz battle")
+      const lower = rawText.toLowerCase();
+      const matchedGame: { id: GameId; label: string; emoji: string } | null =
+        /\b(ludo)\b/.test(lower)
+          ? { id: 'ludo', label: 'Ludo Classic', emoji: '🎲' }
+          : /\b(carrom)\b/.test(lower)
+            ? { id: 'carrom', label: 'Carrom Board', emoji: '🎯' }
+            : /\b(snakes?|ladders?)\b/.test(lower)
+              ? { id: 'snakes', label: 'Snakes & Ladders', emoji: '🐍' }
+              : /\b(connect\s*4|c4)\b/.test(lower)
+                ? { id: 'connect4', label: 'Connect 4', emoji: '🔴' }
+                : /\b(tic\s*tac|tictactoe|xo)\b/.test(lower)
+                  ? { id: 'tictactoe', label: 'Tic-Tac-Toe', emoji: '❌' }
+                  : /\b(reaction|reflex)\b/.test(lower)
+                    ? { id: 'reaction', label: 'Reaction Duel', emoji: '⚡' }
+                    : /\b(quiz|trivia)\b/.test(lower)
+                      ? { id: 'quiz', label: 'Quiz Battle', emoji: '🧠' }
+                      : null;
+
+      if (matchedGame && shouldProcessOnce(`grp_game:${chatId}:${matchedGame.id}`, 8_000)) {
+        const botUsername = await getTelegramBotUsername();
+        const baseUrl = getPublicAppUrl();
+        const launchUrl = botUsername
+          ? `https://t.me/${botUsername}?start=game_${matchedGame.id}`
+          : baseUrl && baseUrl.startsWith('https://')
+            ? `${baseUrl}?game=${matchedGame.id}`
+            : '';
+        await sendChatMessage(
+          chatId as number,
+          [
+            `<blockquote>${matchedGame.emoji} <b>${matchedGame.label.toUpperCase()}</b></blockquote>`,
+            `<blockquote><b>${escapeTelegramHtml(user.displayName)}</b> wants to play <b>${matchedGame.label}</b>! Tap below to join live.</blockquote>`,
+          ].join('\n'),
+          {
+            parseMode: 'HTML',
+            inlineKeyboard: launchUrl
+              ? [[{ text: `${matchedGame.emoji} ᴘʟᴀʏ ${matchedGame.label.toUpperCase()}`, url: launchUrl }]]
+              : undefined,
+          },
+        );
+        return;
+      }
     }
     if (chatType === 'private') {
       await sendChatMessage(
@@ -1333,8 +1376,32 @@ export async function handleTelegramWebhookUpdate(
 
   if (directGameCmds.has(cmd)) {
     const info = directGameCmds.get(cmd)!;
-    const buttons = buildGameMiniAppButtons(info.id === 'ludo' || info.id === 'carrom' ? info.id : undefined);
     const baseUrl = getPublicAppUrl();
+    if (chatType === 'group' || chatType === 'supergroup') {
+      // Telegram forbids web_app buttons inside groups — use a deep-link url button instead
+      const botUsername = await getTelegramBotUsername();
+      const launchUrl = botUsername
+        ? `https://t.me/${botUsername}?start=game_${info.id}`
+        : baseUrl && baseUrl.startsWith('https://')
+          ? `${baseUrl}?game=${info.id}`
+          : '';
+      await sendChatMessage(
+        chatId as number,
+        [
+          `<blockquote>🎮 <b>${info.label.toUpperCase()}</b></blockquote>`,
+          `<blockquote>Tap below to launch <b>${info.label}</b> with live voice chat!</blockquote>`,
+        ].join('\n'),
+        {
+          parseMode: 'HTML',
+          inlineKeyboard: launchUrl
+            ? [[{ text: `ᴘʟᴀʏ ${info.label.toUpperCase()}`, url: launchUrl }]]
+            : undefined,
+        },
+      );
+      return;
+    }
+
+    const buttons = buildGameMiniAppButtons(info.id === 'ludo' || info.id === 'carrom' ? info.id : undefined);
     if (buttons.length > 0) {
       await sendChatMessage(
         chatId as number,
@@ -1357,6 +1424,27 @@ export async function handleTelegramWebhookUpdate(
   }
 
   if (cmd === '/start' || cmd === '/help' || cmd === '/play' || cmd === '/games') {
+    if (cmd === '/start' && /^game_(ludo|carrom|snakes|connect4|tictactoe|reaction|quiz)$/i.test(args)) {
+      const targetGame = args.slice(5).toLowerCase();
+      const baseUrl = getPublicAppUrl();
+      if (baseUrl && baseUrl.startsWith('https://')) {
+        await sendChatMessage(
+          chatId as number,
+          [
+            `<blockquote>🎮 <b>ʟᴀᴜɴᴄʜ ${targetGame.toUpperCase()}</b></blockquote>`,
+            `<blockquote>Tap below to play <b>${targetGame.toUpperCase()}</b> live inside Telegram!</blockquote>`,
+          ].join('\n'),
+          {
+            parseMode: 'HTML',
+            inlineKeyboard: [
+              [{ text: `ᴘʟᴀʏ ${targetGame.toUpperCase()}`, web_app: { url: `${baseUrl}?game=${targetGame}` } }],
+              [{ text: 'ᴀʟʟ ɢᴀᴍᴇꜱ', web_app: { url: baseUrl } }],
+            ],
+          },
+        );
+        return;
+      }
+    }
     if (cmd === '/start' && /^ref_\d+$/i.test(args)) {
       const refRes = recordReferral(`TG-${String(fromId)}`, args, user.displayName);
       if (refRes.ok && refRes.referrerChatId) {
@@ -1496,6 +1584,14 @@ export async function handleTelegramWebhookUpdate(
       ? targetGame
       : 'ludo';
     const label = gameId.toUpperCase();
+    const isGroup = chatType === 'group' || chatType === 'supergroup';
+    const botUsername = isGroup ? await getTelegramBotUsername() : '';
+    const duelBtn: TelegramInlineButton[] =
+      isGroup && botUsername
+        ? [{ text: `⚔️ ᴀᴄᴄᴇᴘᴛ ${label}`, url: `https://t.me/${botUsername}?start=game_${gameId}` }]
+        : baseUrl && baseUrl.startsWith('https://')
+          ? [{ text: `⚔️ ᴀᴄᴄᴇᴘᴛ ${label}`, web_app: { url: `${baseUrl}?game=${gameId}` } }]
+          : [];
     await sendChatMessage(
       chatId as number,
       [
@@ -1504,10 +1600,7 @@ export async function handleTelegramWebhookUpdate(
       ].join('\n'),
       {
         parseMode: 'HTML',
-        inlineKeyboard:
-          baseUrl && baseUrl.startsWith('https://')
-            ? [[{ text: `⚔️ ᴀᴄᴄᴇᴘᴛ ${label}`, web_app: { url: `${baseUrl}?game=${gameId}` } }]]
-            : undefined,
+        inlineKeyboard: duelBtn.length > 0 ? [duelBtn] : undefined,
       },
     );
     return;
