@@ -1,1056 +1,1531 @@
-import { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Ban,
   CheckCircle2,
-  Pause,
+  Clock,
+  Database,
+  Download,
+  Gamepad2,
+  KeyRound,
+  LogOut,
+  Megaphone,
+  MessageSquareOff,
   Play,
-  Plus,
-  QrCode,
   RefreshCw,
-  ShieldAlert,
+  RotateCcw,
+  ScrollText,
+  Search,
+  Send,
+  ShieldCheck,
   Trash2,
-  Webhook,
+  Upload,
+  Users,
+  Wrench,
   XCircle,
 } from 'lucide-react';
-import {
-  type AdminRecord,
-  type AppSettings,
-  type AuditLogRecord,
-  type PaymentSummary,
-  type SubmissionRecord,
-  type TaskRecord,
-  type VerificationMode,
-  type WebhookEventItem,
-  type WithdrawalRecord,
-} from '../types';
-import { formatINR } from '../lib/i18n';
-import {
-  adminCreateTask,
-  adminDeleteTask,
-  adminReviewSubmission,
-  adminReviewWithdrawal,
-  adminSaveSettings,
-  adminSeedStarterTasks,
-  adminToggleTaskStatus,
-  adminUpdateTaskReward,
-} from '../lib/dataService';
-import {
-  fetchWebhookEvents,
-  simulateWebhookEvent,
-} from '../lib/api';
-import { UpiQrCard } from './UpiQrModal';
-import { AdminsTab, BackupRecoveryTab } from './AdminOpsTabs';
+import { GAME_CATALOG, type GameId, type RoomSummary } from '../gameTypes';
+import { PlayerAvatar } from './PlayerAvatar';
 
-type AdminSubTab = 'tasks' | 'submissions' | 'payouts' | 'webhooks' | 'audit' | 'admins' | 'backup';
+interface AdminAuthConfig {
+  hasAdminKey: boolean;
+  envAdminKeySet: boolean;
+  needsFirstRunSetup: boolean;
+  hasTelegramAdminIds: boolean;
+  telegramAdminIdsCount: number;
+  hasTelegramGroup: boolean;
+  firebaseAdminConfigured: boolean;
+}
+
+interface AdminPlayer {
+  playerId: string;
+  name: string;
+  telegramId?: string;
+  username?: string;
+  photoUrl?: string;
+  wins: number;
+  games: number;
+  points: number;
+  favoriteGame?: GameId;
+  lastSeenAt: number;
+  banned?: boolean;
+  banReason?: string;
+  isOnline?: boolean;
+}
+
+interface AuditEntry {
+  id: string;
+  at: string;
+  actor: string;
+  action: string;
+  details: string;
+}
+
+interface BackupHistoryItem {
+  id: string;
+  filename: string;
+  exportedAt: string;
+  triggeredBy: string;
+  source: string;
+  messageId?: number;
+  fileId?: string;
+  sizeBytes?: number;
+  counts: Record<string, number | undefined>;
+}
+
+interface AdminDashboardData {
+  actor: string;
+  overview: {
+    onlinePlayers: number;
+    totalRooms: number;
+    waitingRooms: number;
+    playingRooms: number;
+    finishedRooms: number;
+    registeredPlayers: number;
+    leaderboardCount: number;
+    bannedCount: number;
+    disabledGamesCount: number;
+    gameBreakdown: Record<string, number>;
+  };
+  rooms: RoomSummary[];
+  players: AdminPlayer[];
+  config: {
+    disabledGames: GameId[];
+    announcement: string | null;
+    chatEnabled: boolean;
+  };
+  auditLog: AuditEntry[];
+  serverHealth: {
+    uptimeSec: number;
+    memoryMb: number;
+    nodeVersion: string;
+  };
+  telegramStatus: {
+    configured: boolean;
+    hasBotToken: boolean;
+    hasGroupId: boolean;
+    hasWebhookSecret: boolean;
+    adminIdsCount: number;
+  };
+  backup: {
+    groupConfigured: boolean;
+    maskedGroupId: string | null;
+    autoBackup: {
+      enabled: boolean;
+      intervalMinutes: number;
+      lastRunAt: string | null;
+      nextRunAt: string | null;
+    };
+    lastRestore: {
+      restoredAt: string;
+      actor: string;
+      source: string;
+      counts: Record<string, number | undefined>;
+    } | null;
+    history: BackupHistoryItem[];
+    latestCounts: Record<string, number>;
+  };
+  authConfig: AdminAuthConfig;
+}
+
+type AdminTab = 'overview' | 'rooms' | 'players' | 'controls' | 'database' | 'audit';
 
 interface AdminPanelProps {
-  user: User | null;
-  isAdmin: boolean;
-  admins: AdminRecord[];
-  tasks: TaskRecord[];
-  submissions: SubmissionRecord[];
-  withdrawals: WithdrawalRecord[];
-  auditLogs: AuditLogRecord[];
-  settings: AppSettings;
-  onSignIn: () => void;
-  onRefreshData: () => Promise<void>;
+  onLobbyRefresh: () => void;
 }
 
-function formatDate(ts: { toDate?: () => Date } | null): string {
-  if (!ts || typeof ts.toDate !== 'function') return 'Just now';
-  return ts.toDate().toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+function getTelegramInitDataRaw(): string {
+  const tg = (window as unknown as { Telegram?: { WebApp?: { initData?: string } } }).Telegram;
+  return tg?.WebApp?.initData || '';
 }
 
-export function AdminPanel({
-  user,
-  isAdmin,
-  admins,
-  tasks,
-  submissions,
-  withdrawals,
-  auditLogs,
-  settings,
-  onSignIn,
-  onRefreshData,
-}: AdminPanelProps) {
-  const [subTab, setSubTab] = useState<AdminSubTab>('tasks');
-  const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+function formatUptime(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
 
-  // Create task form state
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [category, setCategory] = useState('Quality Check');
-  const [rewardAmount, setRewardAmount] = useState(String(settings.defaultRewardAmount || 5));
-  const [verificationMode, setVerificationMode] = useState<VerificationMode>('sandbox_otp');
-  const [expirySeconds, setExpirySeconds] = useState('300');
-  const [maxClaims, setMaxClaims] = useState('50');
+export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
+  // Custom admin session token is kept strictly in memory (never localStorage/sessionStorage)
+  const [token, setToken] = useState<string | null>(null);
+  const [authConfig, setAuthConfig] = useState<AdminAuthConfig | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [keyInput, setKeyInput] = useState('');
+  const [setupInput, setSetupInput] = useState('');
+  const [submittingAuth, setSubmittingAuth] = useState(false);
 
-  // Platform settings
-  const [defaultRewardInput, setDefaultRewardInput] = useState(String(settings.defaultRewardAmount || 5));
-  const [minWithdrawInput, setMinWithdrawInput] = useState(String(settings.minWithdrawalAmount || 10));
-  const [supportInput, setSupportInput] = useState(settings.supportContact || '@taskdesk_support');
+  const [subTab, setSubTab] = useState<AdminTab>('overview');
+  const [data, setData] = useState<AdminDashboardData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Filters
-  const [subFilter, setSubFilter] = useState<'all' | SubmissionRecord['status']>('all');
-  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
-  const [rewardDrafts, setRewardDrafts] = useState<Record<string, string>>({});
-  const [auditQuery, setAuditQuery] = useState('');
+  // Room controls
+  const [noticeRoomId, setNoticeRoomId] = useState<string | null>(null);
+  const [noticeText, setNoticeText] = useState('');
 
-  // Webhooks state
-  const [paymentSummary, setPaymentSummary] = useState<PaymentSummary | null>(null);
-  const [webhookEvents, setWebhookEvents] = useState<WebhookEventItem[]>([]);
-  const [lastIdempKey, setLastIdempKey] = useState('');
+  // Player controls
+  const [playerQuery, setPlayerQuery] = useState('');
+  const [banTarget, setBanTarget] = useState<AdminPlayer | null>(null);
+  const [banReason, setBanReason] = useState('');
+  const [pointsTarget, setPointsTarget] = useState<AdminPlayer | null>(null);
+  const [pointsValue, setPointsValue] = useState('');
 
-  // Manual UPI QR payout state
-  const [utrInputs, setUtrInputs] = useState<Record<string, string>>({});
-  const [qrTarget, setQrTarget] = useState<WithdrawalRecord | null>(null);
+  // Config controls
+  const [announcementDraft, setAnnouncementDraft] = useState('');
+  const [confirmResetLb, setConfirmResetLb] = useState(false);
 
-  useEffect(() => {
-    setDefaultRewardInput(String(settings.defaultRewardAmount));
-    setMinWithdrawInput(String(settings.minWithdrawalAmount));
-    setSupportInput(settings.supportContact);
-  }, [settings]);
+  // Restore controls
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingUpload, setPendingUpload] = useState<{
+    filename: string;
+    snapshot: Record<string, unknown>;
+    previewCounts: Record<string, number>;
+  } | null>(null);
+  const [confirmTgRestore, setConfirmTgRestore] = useState<BackupHistoryItem | null>(null);
 
-  const loadWebhooks = async () => {
-    if (!user || !isAdmin) return;
-    try {
-      const data = await fetchWebhookEvents();
-      setPaymentSummary(data.summary);
-      setWebhookEvents(data.events);
-    } catch (err) {
-      setNotice({
-        tone: 'err',
-        text: err instanceof Error ? err.message : 'Unable to load webhook events.',
-      });
-    }
-  };
+  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
+    setToast({ kind, text });
+    window.setTimeout(() => {
+      setToast((curr) => (curr?.text === text ? null : curr));
+    }, 4500);
+  }, []);
 
-  useEffect(() => {
-    if (subTab === 'webhooks' && isAdmin && user) {
-      loadWebhooks();
-    }
-  }, [subTab, isAdmin, user]);
-
-  if (!user) {
-    return (
-      <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center max-w-lg mx-auto my-8 space-y-4">
-        <ShieldAlert className="w-9 h-9 text-slate-400 mx-auto" />
-        <h2 className="text-xl font-semibold text-slate-900">Admin sign-in required</h2>
-        <p className="text-sm text-slate-600">
-          Sign in with your authorized administrator account to manage tasks, review submissions, approve payouts, and inspect webhook logs.
-        </p>
-        <button
-          onClick={onSignIn}
-          className="px-5 py-2.5 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors"
-        >
-          Sign in with Google
-        </button>
-      </div>
-    );
-  }
-
-  if (!isAdmin) {
-    return (
-      <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center max-w-lg mx-auto my-8 space-y-3">
-        <ShieldAlert className="w-9 h-9 text-amber-600 mx-auto" />
-        <h2 className="text-xl font-semibold text-slate-900">Administrator access restricted</h2>
-        <p className="text-sm text-slate-600 leading-relaxed">
-          Signed in as <span className="font-mono text-slate-900">{user.email}</span>. Task management, payout approvals, and audit logs are reserved for verified workspace administrators.
-        </p>
-      </div>
-    );
-  }
-
-  const activeTasksCount = tasks.filter((t) => t.status === 'active').length;
-  const pendingSubsCount = submissions.filter((s) => s.status === 'submitted').length;
-  const pendingPayoutsCount = withdrawals.filter((w) => w.status === 'pending').length;
-
-  const filteredSubs = submissions.filter((s) =>
-    subFilter === 'all' ? true : s.status === subFilter,
+  const authHeaders = useCallback(
+    (tok: string | null) => ({
+      'Content-Type': 'application/json',
+      ...(tok ? { 'x-admin-token': tok } : {}),
+    }),
+    [],
   );
-  const filteredAudits = auditLogs.filter((log) => {
-    const q = auditQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      log.action.toLowerCase().includes(q) ||
-      log.summary.toLowerCase().includes(q) ||
-      log.entityId.toLowerCase().includes(q) ||
-      log.actorEmail.toLowerCase().includes(q)
-    );
-  });
 
-  const handleCreateTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (title.trim().length < 3 || description.trim().length < 5) {
-      setNotice({ tone: 'err', text: 'Provide a task title (min 3 chars) and description (min 5 chars).' });
-      return;
-    }
-    setNotice(null);
-    setBusyId('create-task');
-    try {
-      await adminCreateTask({
-        admin: user,
-        title,
-        description,
-        category: category || 'General',
-        rewardAmount: Number(rewardAmount) || 5,
-        verificationMode,
-        expirySeconds: Number(expirySeconds) || 300,
-        maxClaims: Number(maxClaims) || 50,
-      });
-      setTitle('');
-      setDescription('');
-      await onRefreshData();
-      setNotice({ tone: 'ok', text: `Task created with ${formatINR(Number(rewardAmount) || 5)} reward.` });
-    } catch (err) {
-      setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Failed to create task.' });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleSeedTasks = async () => {
-    setNotice(null);
-    setBusyId('seed-tasks');
-    try {
-      await adminSeedStarterTasks(user);
-      await onRefreshData();
-      setNotice({ tone: 'ok', text: 'Starter ₹5 micro-tasks added to the active queue.' });
-    } catch (err) {
-      setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Could not seed starter tasks.' });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setNotice(null);
-    setBusyId('save-settings');
-    try {
-      await adminSaveSettings(user, {
-        defaultRewardAmount: Number(defaultRewardInput) || 5,
-        minWithdrawalAmount: Number(minWithdrawInput) || 10,
-        defaultExpirySeconds: settings.defaultExpirySeconds || 300,
-        supportContact: supportInput || '@taskdesk_support',
-      });
-      await onRefreshData();
-      setNotice({ tone: 'ok', text: 'Platform reward defaults saved.' });
-    } catch (err) {
-      setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Failed to save settings.' });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleReviewSub = async (sub: SubmissionRecord, decision: 'approved' | 'rejected') => {
-    setNotice(null);
-    setBusyId(`sub-${sub.id}`);
-    try {
-      await adminReviewSubmission({
-        admin: user,
-        submission: sub,
-        decision,
-        reviewNote: reviewNotes[sub.id] || '',
-      });
-      await onRefreshData();
-      setNotice({
-        tone: 'ok',
-        text:
-          decision === 'approved'
-            ? `Approved ${sub.id} and credited ${formatINR(sub.rewardAmount)} to ledger.`
-            : `Rejected submission ${sub.id}.`,
-      });
-    } catch (err) {
-      setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Review action failed.' });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleReviewPayout = async (wd: WithdrawalRecord, decision: 'paid' | 'rejected') => {
-    setNotice(null);
-    const manualUtr = (utrInputs[wd.id] || '').trim();
-    if (decision === 'paid' && manualUtr.length < 4) {
-      setNotice({
-        tone: 'err',
-        text: 'Enter the manual UPI UTR / transaction reference number (min 4 characters) before marking paid.',
-      });
-      return;
-    }
-    setBusyId(`wd-${wd.id}`);
-    try {
-      await adminReviewWithdrawal({
-        admin: user,
-        withdrawal: wd,
-        decision,
-        providerRef: decision === 'paid' ? `UTR-${manualUtr}` : '',
-        reviewNote:
-          reviewNotes[wd.id] ||
-          (decision === 'paid' ? 'Paid manually via UPI QR' : 'Declined by reviewer'),
-      });
-      await onRefreshData();
-      setUtrInputs((prev) => {
-        const next = { ...prev };
-        delete next[wd.id];
-        return next;
-      });
-      setNotice({
-        tone: 'ok',
-        text:
-          decision === 'paid'
-            ? `Payout ${wd.id} marked paid with reference UTR-${manualUtr} and logged to ledger.`
-            : `Withdrawal ${wd.id} rejected.`,
-      });
-    } catch (err) {
-      setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Payout action failed.' });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleSimulateWebhook = async (opts: { tamper?: boolean; reuseKey?: boolean }) => {
-    setNotice(null);
-    setBusyId('sim-webhook');
-    try {
-      const res = await simulateWebhookEvent({
-        withdrawalId: withdrawals[0]?.id || 'WD-SANDBOX-001',
-        amount: withdrawals[0]?.amount || 25,
-        eventType: 'payout.settled',
-        tamperSignature: Boolean(opts.tamper),
-        idempotencyKey: opts.reuseKey && lastIdempKey ? lastIdempKey : undefined,
-      });
-      if (!opts.tamper && !opts.reuseKey) {
-        setLastIdempKey(res.event.idempotencyKey);
+  const fetchDashboard = useCallback(
+    async (tok: string) => {
+      setLoading(true);
+      try {
+        const res = await fetch('/api/admin/dashboard', {
+          headers: { 'x-admin-token': tok },
+        });
+        if (res.status === 401 || res.status === 403) {
+          setToken(null);
+          setData(null);
+          setAuthError('Admin session expired. Sign in again.');
+          return;
+        }
+        if (!res.ok) {
+          showToast('err', 'Could not load admin dashboard.');
+          return;
+        }
+        const json = (await res.json()) as AdminDashboardData;
+        setData(json);
+        setAnnouncementDraft(json.config.announcement || '');
+      } catch {
+        showToast('err', 'Network error while loading dashboard.');
+      } finally {
+        setLoading(false);
       }
-      await loadWebhooks();
-      setNotice({
-        tone: res.simulatedStatus === 401 ? 'err' : 'ok',
-        text: `HTTP ${res.simulatedStatus}: ${res.message}`,
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const cfgRes = await fetch('/api/admin/auth/config');
+        if (cfgRes.ok && active) {
+          setAuthConfig((await cfgRes.json()) as AdminAuthConfig);
+        }
+      } catch {
+        // Ignore network hiccup
+      }
+
+      // Silently attempt verified Telegram Mini App Admin login when opened from Telegram
+      const initData = getTelegramInitDataRaw();
+      if (initData) {
+        try {
+          const tgRes = await fetch('/api/admin/auth/telegram', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData }),
+          });
+          if (tgRes.ok && active) {
+            const tgJson = (await tgRes.json()) as { token?: string };
+            if (tgJson.token) {
+              setToken(tgJson.token);
+              setAuthLoading(false);
+              return;
+            }
+          }
+        } catch {
+          // Fall through to manual key gate
+        }
+      }
+      if (active) setAuthLoading(false);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    fetchDashboard(token);
+    const id = window.setInterval(() => fetchDashboard(token), 12000);
+    return () => window.clearInterval(id);
+  }, [token, fetchDashboard]);
+
+  const handleKeySignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setSubmittingAuth(true);
+    try {
+      const res = await fetch('/api/admin/auth/key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: keyInput }),
       });
-    } catch (err) {
-      setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Simulation failed.' });
+      const json = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (!res.ok || !json.token) {
+        setAuthError(json.error || 'Invalid admin key.');
+        return;
+      }
+      setKeyInput('');
+      setToken(json.token);
+    } catch {
+      setAuthError('Could not reach server.');
     } finally {
-      setBusyId(null);
+      setSubmittingAuth(false);
     }
   };
 
-  const tabs: Array<{ id: AdminSubTab; label: string }> = [
-    { id: 'tasks', label: `Tasks (${tasks.length})` },
-    { id: 'submissions', label: `Submissions (${pendingSubsCount} pending)` },
-    { id: 'payouts', label: `Payouts (${pendingPayoutsCount} pending)` },
-    { id: 'admins', label: `Admins (${admins.length + 1})` },
-    { id: 'backup', label: 'Backup & Recovery' },
-    { id: 'webhooks', label: 'Webhooks' },
-    { id: 'audit', label: 'Audit Logs' },
+  const handleFirstRunSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setSubmittingAuth(true);
+    try {
+      const res = await fetch('/api/admin/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: setupInput }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (!res.ok || !json.token) {
+        setAuthError(json.error || 'Setup failed.');
+        return;
+      }
+      setSetupInput('');
+      setToken(json.token);
+      showToast('ok', 'Admin passcode claimed. Remember to set ADMIN_PANEL_KEY in Render env for persistence.');
+    } catch {
+      setAuthError('Could not reach server.');
+    } finally {
+      setSubmittingAuth(false);
+    }
+  };
+
+  const runPost = async (
+    label: string,
+    url: string,
+    body?: Record<string, unknown>,
+    successMsg?: string,
+  ) => {
+    if (!token) return null;
+    setBusyAction(label);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        showToast('err', String(json.error || 'Action failed.'));
+        return null;
+      }
+      if (successMsg) showToast('ok', successMsg);
+      await fetchDashboard(token);
+      onLobbyRefresh();
+      return json;
+    } catch {
+      showToast('err', 'Network error executing action.');
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    if (!token) return;
+    setBusyAction('download');
+    try {
+      const res = await fetch('/api/admin/backup/download', {
+        headers: { 'x-admin-token': token },
+      });
+      if (!res.ok) {
+        showToast('err', 'Failed to download backup.');
+        return;
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const match = cd.match(/filename="([^"]+)"/);
+      const filename = match?.[1] || `playarena-backup-${Date.now()}.json`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('ok', `Downloaded ${filename}`);
+    } catch {
+      showToast('err', 'Download failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const playArena = (parsed.playArena || {}) as Record<string, unknown>;
+      const botState = (parsed.botState || {}) as Record<string, unknown>;
+      const legacy = (parsed.data || {}) as Record<string, unknown>;
+      const counts: Record<string, number> = {
+        Players: Array.isArray(playArena.players) ? playArena.players.length : 0,
+        Leaderboard: Array.isArray(playArena.leaderboard) ? playArena.leaderboard.length : 0,
+        Bans: Array.isArray(playArena.bannedIds) ? playArena.bannedIds.length : 0,
+        'Bot Users': Array.isArray(botState.users)
+          ? botState.users.length
+          : Array.isArray(legacy.users)
+            ? legacy.users.length
+            : 0,
+        Tasks: Array.isArray(botState.tasks)
+          ? botState.tasks.length
+          : Array.isArray(legacy.tasks)
+            ? legacy.tasks.length
+            : 0,
+        Submissions: Array.isArray(botState.submissions)
+          ? botState.submissions.length
+          : Array.isArray(legacy.submissions)
+            ? legacy.submissions.length
+            : 0,
+      };
+      setPendingUpload({ filename: file.name, snapshot: parsed, previewCounts: counts });
+    } catch {
+      showToast('err', 'Selected file is not valid JSON.');
+    }
+  };
+
+  const filteredPlayers = useMemo(() => {
+    const list = data?.players || [];
+    const q = playerQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.playerId.toLowerCase().includes(q) ||
+        (p.username || '').toLowerCase().includes(q) ||
+        (p.telegramId || '').includes(q),
+    );
+  }, [data?.players, playerQuery]);
+
+  // --- Auth Gate ---
+  if (!token) {
+    return (
+      <div className="max-w-lg mx-auto py-4 space-y-5">
+        <div className="bg-white border-2 border-stone-200 rounded-2xl p-6 sm:p-7 space-y-5 shadow-sm">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-blue-700 text-white flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-stone-900">PlayArena Admin Panel</h1>
+              <p className="text-xs text-stone-500">
+                Manage live tables, players, maintenance &amp; Telegram database backups.
+              </p>
+            </div>
+          </div>
+
+          {authLoading ? (
+            <div className="text-sm text-stone-500 py-4 text-center">Checking admin session…</div>
+          ) : (
+            <>
+              {authError && (
+                <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl px-3.5 py-2.5 text-xs font-medium">
+                  {authError}
+                </div>
+              )}
+
+              {authConfig?.needsFirstRunSetup ? (
+                <form onSubmit={handleFirstRunSetup} className="space-y-3">
+                  <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5 leading-relaxed">
+                    <strong>First-run setup:</strong> <code>ADMIN_PANEL_KEY</code> is not set in server env yet. Choose a temporary passcode (min 6 chars) to unlock Admin Panel now. Set <code>ADMIN_PANEL_KEY</code> in Render Environment for permanent login across restarts.
+                  </div>
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-stone-700">Create Admin Passcode</span>
+                    <input
+                      type="password"
+                      value={setupInput}
+                      onChange={(e) => setSetupInput(e.target.value)}
+                      placeholder="Enter at least 6 characters"
+                      required
+                      minLength={6}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={submittingAuth}
+                    className="w-full min-h-[44px] rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    {submittingAuth ? 'Claiming…' : 'Set Passcode & Enter Admin'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleKeySignIn} className="space-y-3">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-stone-700">Admin Panel Key</span>
+                    <input
+                      type="password"
+                      value={keyInput}
+                      onChange={(e) => setKeyInput(e.target.value)}
+                      placeholder="Enter ADMIN_PANEL_KEY"
+                      required
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={submittingAuth}
+                    className="w-full min-h-[44px] rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    {submittingAuth ? 'Verifying…' : 'Unlock Admin Panel'}
+                  </button>
+                </form>
+              )}
+
+              {authConfig && (
+                <div className="border-t border-stone-200 pt-4 space-y-2 text-xs">
+                  <div className="font-semibold text-stone-700">Server Auth Readiness</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-stone-600">
+                    <div className="flex items-center gap-1.5">
+                      {authConfig.envAdminKeySet ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      ) : (
+                        <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      <span>ADMIN_PANEL_KEY {authConfig.envAdminKeySet ? 'set' : 'not set'}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {authConfig.hasTelegramAdminIds ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      ) : (
+                        <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      <span>TELEGRAM_ADMIN_IDS ({authConfig.telegramAdminIdsCount})</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 sm:col-span-2">
+                      {authConfig.hasTelegramGroup ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
+                      )}
+                      <span>
+                        Database Group: {authConfig.hasTelegramGroup ? 'Connected' : 'Set TELEGRAM_BOT_TOKEN & TELEGRAM_BACKUP_GROUP_ID'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const tabs: Array<{ id: AdminTab; label: string; icon: typeof Activity }> = [
+    { id: 'overview', label: 'Overview', icon: Activity },
+    { id: 'rooms', label: 'Live Rooms', icon: Gamepad2 },
+    { id: 'players', label: 'Players', icon: Users },
+    { id: 'controls', label: 'Game Controls', icon: Wrench },
+    { id: 'database', label: 'Database & Recovery', icon: Database },
+    { id: 'audit', label: 'Audit Log', icon: ScrollText },
   ];
+
+  const ov = data?.overview;
+  const bk = data?.backup;
 
   return (
     <div className="space-y-6">
-      {/* Admin KPI row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">Active Tasks</div>
-          <div className="font-mono text-2xl font-semibold text-slate-900 mt-1 tabular-nums">
-            {activeTasksCount}
+      {/* Header Bar */}
+      <div className="bg-white border border-stone-200 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-blue-700 text-white flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5" />
           </div>
-          <div className="text-xs text-slate-400 mt-1 tabular-nums">{tasks.length} total configured</div>
+          <div>
+            <h1 className="text-lg sm:text-xl font-bold text-stone-900">Admin Console</h1>
+            <p className="text-xs text-stone-500">
+              Signed in as <span className="font-semibold text-stone-800">{data?.actor || 'Admin'}</span>
+              {data?.serverHealth && ` · Uptime ${formatUptime(data.serverHealth.uptimeSec)} · ${data.serverHealth.memoryMb} MB RAM`}
+            </p>
+          </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">Pending Reviews</div>
-          <div className="font-mono text-2xl font-semibold text-amber-700 mt-1 tabular-nums">
-            {pendingSubsCount}
-          </div>
-          <div className="text-xs text-slate-400 mt-1 tabular-nums">{submissions.length} total submissions</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">Pending Payouts</div>
-          <div className="font-mono text-2xl font-semibold text-slate-900 mt-1 tabular-nums">
-            {pendingPayoutsCount}
-          </div>
-          <div className="text-xs text-slate-400 mt-1 tabular-nums">{withdrawals.length} requests total</div>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <div className="text-xs text-slate-500">Default Task Reward</div>
-          <div className="font-mono text-2xl font-semibold text-emerald-700 mt-1 tabular-nums">
-            {formatINR(settings.defaultRewardAmount)}
-          </div>
-          <div className="text-xs text-slate-400 mt-1 tabular-nums">
-            Min withdrawal {formatINR(settings.minWithdrawalAmount)}
-          </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => fetchDashboard(token)}
+            disabled={loading}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-stone-300 bg-white text-stone-800 hover:bg-stone-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setToken(null);
+              setData(null);
+            }}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-stone-300 bg-white text-stone-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Lock
+          </button>
         </div>
       </div>
 
-      {/* Sub-navigation bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => {
-                setSubTab(tab.id);
-                setNotice(null);
-              }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                subTab === tab.id
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <button
-          onClick={onRefreshData}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh
-        </button>
-      </div>
-
-      {notice && (
+      {toast && (
         <div
-          className={`rounded-lg px-4 py-3 text-sm border ${
-            notice.tone === 'ok'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-red-50 border-red-200 text-red-800'
+          className={`rounded-xl px-4 py-3 text-sm font-medium border flex items-center justify-between gap-3 ${
+            toast.kind === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
-          {notice.text}
+          <span>{toast.text}</span>
+          <button type="button" onClick={() => setToast(null)} className="text-xs underline shrink-0">
+            Close
+          </button>
         </div>
       )}
 
-      {/* TASKS TAB */}
-      {subTab === 'tasks' && (
-        <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-6 items-start">
-          <div className="space-y-5">
-            <form
-              onSubmit={handleCreateTask}
-              className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3.5"
+      {/* Sub-navigation */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        {tabs.map((t) => {
+          const Icon = t.icon;
+          const active = subTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 transition-colors border ${
+                active
+                  ? 'bg-blue-700 text-white border-blue-700'
+                  : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+              }`}
             >
-              <h3 className="text-base font-semibold text-slate-900">Create Micro-Task</h3>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Task Title</label>
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Verify catalog entry format"
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Instructions</label>
-                <textarea
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  rows={3}
-                  placeholder="Describe the compliance-safe check and sandbox verification step..."
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Reward (₹)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={rewardAmount}
-                    onChange={(e) => setRewardAmount(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Max Claims</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10000}
-                    value={maxClaims}
-                    onChange={(e) => setMaxClaims(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Verification</label>
-                  <select
-                    value={verificationMode}
-                    onChange={(e) => setVerificationMode(e.target.value as VerificationMode)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="sandbox_otp">Sandbox OTP</option>
-                    <option value="signed_link">Signed Link</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Expiry (sec)</label>
-                  <input
-                    type="number"
-                    min={60}
-                    max={1800}
-                    value={expirySeconds}
-                    onChange={(e) => setExpirySeconds(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
-                <input
-                  type="text"
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busyId === 'create-task'}
-                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Plus className="w-4 h-4" />
-                {busyId === 'create-task' ? 'Publishing...' : 'Publish Task'}
-              </button>
-            </form>
+              <Icon className="w-3.5 h-3.5" />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
 
-            {/* Default Reward Settings */}
-            <form
-              onSubmit={handleSaveSettings}
-              className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3"
-            >
-              <h3 className="text-sm font-semibold text-slate-900">Platform Defaults</h3>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-600 mb-1">Default Reward (₹)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={defaultRewardInput}
-                    onChange={(e) => setDefaultRewardInput(e.target.value)}
-                    className="w-full px-3 py-1.5 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-600 mb-1">Min Payout (₹)</label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={5000}
-                    value={minWithdrawInput}
-                    onChange={(e) => setMinWithdrawInput(e.target.value)}
-                    className="w-full px-3 py-1.5 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
-                  />
-                </div>
+      {/* OVERVIEW */}
+      {subTab === 'overview' && ov && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+            {[
+              { label: 'Online Now', value: ov.onlinePlayers, accent: 'text-blue-700' },
+              { label: 'Active Rooms', value: ov.totalRooms, accent: 'text-stone-900' },
+              { label: 'Registered', value: ov.registeredPlayers, accent: 'text-stone-900' },
+              { label: 'Banned', value: ov.bannedCount, accent: ov.bannedCount > 0 ? 'text-red-700' : 'text-stone-900' },
+              { label: 'Maintenance', value: ov.disabledGamesCount, accent: ov.disabledGamesCount > 0 ? 'text-amber-700' : 'text-stone-900' },
+            ].map((kpi) => (
+              <div key={kpi.label} className="bg-white border border-stone-200 rounded-2xl p-4">
+                <div className="text-xs text-stone-500">{kpi.label}</div>
+                <div className={`text-2xl font-bold font-mono tabular-nums mt-1 ${kpi.accent}`}>{kpi.value}</div>
               </div>
-              <div>
-                <label className="block text-xs text-slate-600 mb-1">Support Handle</label>
-                <input
-                  type="text"
-                  value={supportInput}
-                  onChange={(e) => setSupportInput(e.target.value)}
-                  className="w-full px-3 py-1.5 text-sm font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busyId === 'save-settings'}
-                className="w-full py-2 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-800"
-              >
-                {busyId === 'save-settings' ? 'Saving...' : 'Save Defaults'}
-              </button>
-            </form>
+            ))}
           </div>
 
-          {/* Task Catalog Table */}
-          <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <h3 className="text-base font-semibold text-slate-900">Task Catalog</h3>
-              {tasks.length === 0 && (
-                <button
-                  onClick={handleSeedTasks}
-                  disabled={busyId === 'seed-tasks'}
-                  className="px-3 py-1.5 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {busyId === 'seed-tasks' ? 'Seeding...' : 'Seed 4 starter ₹5 tasks'}
-                </button>
-              )}
-            </div>
-            {tasks.length === 0 ? (
-              <div className="p-10 text-center space-y-2 text-sm text-slate-500">
-                <p>No micro-tasks published yet.</p>
-                <p className="text-xs">Use the form on the left or seed 4 sample ₹5 tasks to populate the bot queue.</p>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-stone-900">Active Tables by Game</h2>
+                <span className="text-xs text-stone-500 tabular-nums">
+                  {ov.playingRooms} playing · {ov.waitingRooms} waiting
+                </span>
               </div>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {tasks.map((task) => {
-                  const draftVal = rewardDrafts[task.id] ?? String(task.rewardAmount);
+              <div className="space-y-3">
+                {GAME_CATALOG.map((g) => {
+                  const count = ov.gameBreakdown[g.id] || 0;
+                  const pct = ov.totalRooms > 0 ? Math.min(100, Math.round((count / ov.totalRooms) * 100)) : 0;
+                  const isMaint = data.config.disabledGames.includes(g.id);
                   return (
-                    <div key={task.id} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
-                          <span className="font-mono text-slate-700">{task.id}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{task.category}</span>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className={`font-semibold ${
-                              task.status === 'active' ? 'text-emerald-700' : 'text-amber-700'
-                            }`}
-                          >
-                            {task.status === 'active' ? 'Active' : 'Paused'}
-                          </span>
-                        </div>
-                        <div className="font-semibold text-slate-900">{task.title}</div>
-                        <div className="text-xs text-slate-600 tabular-nums">
-                          {task.verificationMode === 'sandbox_otp' ? 'Sandbox OTP' : 'Signed Link'} ·{' '}
-                          {task.expirySeconds}s window · {task.claimedCount}/{task.maxClaims} claimed
-                        </div>
+                    <div key={g.id} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-stone-800">
+                          {g.title} {isMaint ? '(Maintenance)' : ''}
+                        </span>
+                        <span className="font-mono text-stone-600 tabular-nums">{count}</span>
                       </div>
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <div className="flex items-center gap-1">
-                          <span className="text-xs text-slate-500">₹</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={500}
-                            value={draftVal}
-                            onChange={(e) =>
-                              setRewardDrafts((prev) => ({ ...prev, [task.id]: e.target.value }))
-                            }
-                            className="w-16 px-2 py-1 text-xs font-mono border border-slate-200 rounded-md tabular-nums"
-                          />
-                          {Number(draftVal) !== task.rewardAmount && (
-                            <button
-                              onClick={async () => {
-                                setNotice(null);
-                                try {
-                                  await adminUpdateTaskReward(user, task, Number(draftVal) || 5);
-                                  await onRefreshData();
-                                  setNotice({ tone: 'ok', text: `Reward updated for ${task.id}.` });
-                                } catch (err) {
-                                  setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Failed to update reward.' });
-                                }
-                              }}
-                              className="px-2 py-1 text-xs font-medium bg-slate-900 text-white rounded-md"
-                            >
-                              Save
-                            </button>
-                          )}
-                        </div>
-                        <button
-                          onClick={async () => {
-                            setNotice(null);
-                            try {
-                              await adminToggleTaskStatus(user, task);
-                              await onRefreshData();
-                              setNotice({
-                                tone: 'ok',
-                                text: `${task.id} ${task.status === 'active' ? 'paused' : 'resumed'}.`,
-                              });
-                            } catch (err) {
-                              setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Failed to update task status.' });
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 text-slate-700"
-                        >
-                          {task.status === 'active' ? (
-                            <>
-                              <Pause className="w-3.5 h-3.5" />
-                              Pause
-                            </>
-                          ) : (
-                            <>
-                              <Play className="w-3.5 h-3.5" />
-                              Resume
-                            </>
-                          )}
-                        </button>
-                        <button
-                          onClick={async () => {
-                            setNotice(null);
-                            try {
-                              await adminDeleteTask(user, task);
-                              await onRefreshData();
-                              setNotice({ tone: 'ok', text: `Deleted ${task.id}.` });
-                            } catch (err) {
-                              setNotice({ tone: 'err', text: err instanceof Error ? err.message : 'Failed to delete task.' });
-                            }
-                          }}
-                          aria-label={`Delete ${task.title}`}
-                          className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                      <div className="h-2 rounded-full bg-stone-100 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${isMaint ? 'bg-amber-500' : 'bg-blue-600'}`}
+                          style={{ width: `${pct}%` }}
+                        />
                       </div>
                     </div>
                   );
                 })}
               </div>
-            )}
-          </section>
+            </div>
+
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4 flex flex-col justify-between">
+              <div className="space-y-2">
+                <h2 className="text-base font-bold text-stone-900">Quick Operations</h2>
+                <p className="text-xs text-stone-500 leading-relaxed">
+                  Save a full JSON snapshot directly to your private Telegram database group, or clear finished rooms to keep lobby snappy.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  disabled={busyAction === 'backup-now'}
+                  onClick={() =>
+                    runPost('backup-now', '/api/admin/backup/now', undefined, 'Backup sent & pinned to Telegram database group!')
+                  }
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 rounded-xl bg-blue-700 text-white text-xs font-bold hover:bg-blue-800 disabled:opacity-60"
+                >
+                  <Database className="w-4 h-4" />
+                  {busyAction === 'backup-now' ? 'Backing up…' : 'Backup to Group Now'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction === 'clean-rooms'}
+                  onClick={() =>
+                    runPost('clean-rooms', '/api/admin/rooms/clean', undefined, 'Cleaned finished rooms.')
+                  }
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 rounded-xl border border-stone-300 bg-white text-stone-900 text-xs font-bold hover:bg-stone-50 disabled:opacity-60"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Clean Finished Rooms ({ov.finishedRooms})
+                </button>
+              </div>
+              <div className="text-xs text-stone-500 border-t border-stone-100 pt-3">
+                Database Group:{' '}
+                <strong className={bk?.groupConfigured ? 'text-emerald-700' : 'text-amber-700'}>
+                  {bk?.groupConfigured ? `Connected (${bk.maskedGroupId})` : 'Not configured'}
+                </strong>
+                {' · '}
+                Node {data.serverHealth.nodeVersion}
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
-      {/* SUBMISSIONS TAB */}
-      {subTab === 'submissions' && (
-        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-            <h3 className="text-base font-semibold text-slate-900">Submission Queue</h3>
-            <div className="flex flex-wrap items-center gap-1">
-              {(['all', 'submitted', 'claimed', 'approved', 'rejected', 'expired'] as const).map(
-                (st) => (
-                  <button
-                    key={st}
-                    onClick={() => setSubFilter(st)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md capitalize ${
-                      subFilter === st
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ),
-              )}
-            </div>
+      {/* LIVE ROOMS */}
+      {subTab === 'rooms' && data && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-bold text-stone-900">All Live Rooms ({data.rooms.length})</h2>
+            <button
+              type="button"
+              onClick={() => runPost('clean-rooms', '/api/admin/rooms/clean', undefined, 'Cleaned finished rooms.')}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-semibold rounded-xl border border-stone-300 bg-white hover:bg-stone-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Clean Finished
+            </button>
           </div>
-          {filteredSubs.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No submissions match the selected filter.
+
+          {data.rooms.length === 0 ? (
+            <div className="bg-white border border-stone-200 rounded-2xl p-8 text-center text-sm text-stone-500">
+              No active rooms right now.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100">
-              {filteredSubs.map((sub) => (
-                <div key={sub.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-3">
+              {data.rooms.map((room) => (
+                <div
+                  key={room.id}
+                  className="bg-white border border-stone-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                >
                   <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
-                      <span className="font-mono text-slate-800">{sub.id}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>Queue #{sub.queuePosition}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono font-semibold text-slate-900">
-                        {formatINR(sub.rewardAmount)}
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono font-bold text-blue-800">{room.code}</span>
+                      <span className="font-semibold text-stone-900 uppercase">{room.game}</span>
+                      <span className="text-stone-500">
+                        {room.status} · {room.players.length}/{room.maxPlayers} players{room.isPrivate ? ' · Private' : ''}
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="capitalize font-medium text-slate-700">{sub.status}</span>
                     </div>
-                    <div className="font-medium text-slate-900">{sub.taskTitle}</div>
-                    <div className="text-xs text-slate-500">
-                      {sub.userName} ({sub.userEmail}) · Proof:{' '}
-                      <span className="font-mono text-slate-700">
-                        {sub.verificationProof || 'pending verification'}
-                      </span>
+                    <div className="text-xs text-stone-600 truncate">
+                      Players: {room.players.map((p) => `${p.name}${p.isBot ? ' (Bot)' : ''}`).join(', ')}
                     </div>
                   </div>
-
-                  {sub.status === 'submitted' && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <input
-                        type="text"
-                        value={reviewNotes[sub.id] || ''}
-                        onChange={(e) =>
-                          setReviewNotes((prev) => ({ ...prev, [sub.id]: e.target.value }))
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {room.status === 'waiting' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runPost(`start-${room.id}`, `/api/admin/rooms/${room.id}/start`, undefined, `Started room ${room.code}.`)
                         }
-                        placeholder="Optional note"
-                        className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg w-40"
-                      />
-                      <button
-                        onClick={() => handleReviewSub(sub, 'approved')}
-                        disabled={busyId === `sub-${sub.id}`}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 disabled:opacity-50"
+                        className="min-h-[36px] inline-flex items-center gap-1 px-3 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
                       >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Approve
+                        <Play className="w-3.5 h-3.5" />
+                        Start w/ Bot
                       </button>
-                      <button
-                        onClick={() => handleReviewSub(sub, 'rejected')}
-                        disabled={busyId === `sub-${sub.id}`}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium border border-red-200 text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-50"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        Reject
-                      </button>
-                    </div>
-                  )}
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNoticeRoomId(room.id);
+                        setNoticeText('');
+                      }}
+                      className="min-h-[36px] inline-flex items-center gap-1 px-3 text-xs font-semibold rounded-lg border border-stone-300 bg-white text-stone-800 hover:bg-stone-50"
+                    >
+                      <Megaphone className="w-3.5 h-3.5" />
+                      Notice
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runPost(`close-${room.id}`, `/api/admin/rooms/${room.id}/close`, undefined, `Closed room ${room.code}.`)
+                      }
+                      className="min-h-[36px] inline-flex items-center gap-1 px-3 text-xs font-semibold rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      Close
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           )}
-        </section>
+        </div>
       )}
 
-      {/* PAYOUTS TAB */}
-      {subTab === 'payouts' && (
-        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200">
-            <h3 className="text-base font-semibold text-slate-900">Withdrawal Approval Queue</h3>
+      {/* PLAYERS */}
+      {subTab === 'players' && data && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-bold text-stone-900">Players Registry ({filteredPlayers.length})</h2>
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={playerQuery}
+                onChange={(e) => setPlayerQuery(e.target.value)}
+                placeholder="Search name, @user, TG ID…"
+                className="w-full min-h-[38px] pl-9 pr-3 text-xs rounded-xl border border-stone-300 bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
           </div>
-          {withdrawals.length === 0 ? (
-            <div className="p-10 text-center text-sm text-slate-500">
-              No withdrawal requests submitted yet.
+
+          {filteredPlayers.length === 0 ? (
+            <div className="bg-white border border-stone-200 rounded-2xl p-8 text-center text-sm text-stone-500">
+              No players recorded yet. Players appear here automatically as they join.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100">
-              {withdrawals.map((wd) => (
-                <div key={wd.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 tabular-nums">
-                      <span className="font-mono text-slate-800">{wd.id}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono font-semibold text-slate-900">{formatINR(wd.amount)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="uppercase">{wd.method}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="capitalize font-medium text-slate-700">{wd.status}</span>
-                    </div>
-                    <div className="text-sm font-medium text-slate-900">
-                      {wd.userName} ({wd.userEmail}) — <span className="font-mono">{wd.payoutHandle}</span>
-                    </div>
-                    <div className="text-xs text-slate-500 font-mono">
-                      Idempotency: {wd.idempotencyKey}
-                      {wd.providerRef ? ` · Ref: ${wd.providerRef}` : ''}
-                    </div>
-                  </div>
-                  {wd.status === 'pending' && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {wd.method === 'upi' && (
-                        <button
-                          onClick={() => setQrTarget(wd)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium border border-blue-200 text-blue-700 bg-blue-50 rounded-lg hover:bg-blue-100"
-                        >
-                          <QrCode className="w-3.5 h-3.5" />
-                          Show QR
-                        </button>
-                      )}
-                      <input
-                        type="text"
-                        value={utrInputs[wd.id] || ''}
-                        onChange={(e) =>
-                          setUtrInputs((prev) => ({ ...prev, [wd.id]: e.target.value }))
-                        }
-                        placeholder="Enter UTR / Ref No."
-                        className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg w-40 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                      />
-                      <button
-                        onClick={() => handleReviewPayout(wd, 'paid')}
-                        disabled={busyId === `wd-${wd.id}`}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Mark Paid
-                      </button>
-                      <button
-                        onClick={() => handleReviewPayout(wd, 'rejected')}
-                        disabled={busyId === `wd-${wd.id}`}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium border border-red-200 text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-50"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        Reject
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {qrTarget && (
-        <UpiQrCard
-          title="Scan to Pay via UPI"
-          payoutHandle={qrTarget.payoutHandle}
-          amount={qrTarget.amount}
-          referenceId={qrTarget.id}
-          payeeName={qrTarget.userName}
-          onClose={() => setQrTarget(null)}
-        />
-      )}
-
-      {/* WEBHOOKS & PAYMENTS TAB */}
-      {subTab === 'webhooks' && (
-        <div className="space-y-5">
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-                  <Webhook className="w-4 h-4 text-slate-600" />
-                  Payment Provider Adapter
-                </h3>
-                <p className="text-xs text-slate-600 mt-1">
-                  All payout callbacks verify HMAC-SHA256 signatures via <span className="font-mono">X-TaskDesk-Signature</span> and deduplicate using idempotency keys. Secrets stay exclusively in server environment variables.
-                </p>
-              </div>
-              <div className="text-xs text-slate-500 text-right tabular-nums">
-                <div>Mode: <span className="font-mono text-slate-900">{paymentSummary?.mode || 'sandbox'}</span></div>
-                <div>
-                  Env secret:{' '}
-                  <span className="font-medium text-slate-800">
-                    {paymentSummary?.webhookSecretConfigured ? 'Configured' : 'Ephemeral sandbox'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-              <button
-                onClick={() => handleSimulateWebhook({})}
-                disabled={busyId === 'sim-webhook'}
-                className="px-3.5 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50"
-              >
-                Send Signed Webhook
-              </button>
-              <button
-                onClick={() => handleSimulateWebhook({ reuseKey: true })}
-                disabled={busyId === 'sim-webhook' || !lastIdempKey}
-                className="px-3.5 py-2 text-xs font-medium border border-slate-200 text-slate-800 rounded-lg hover:bg-slate-50 disabled:opacity-50"
-              >
-                Replay Last Idempotency Key
-              </button>
-              <button
-                onClick={() => handleSimulateWebhook({ tamper: true })}
-                disabled={busyId === 'sim-webhook'}
-                className="px-3.5 py-2 text-xs font-medium border border-red-200 text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-50"
-              >
-                Test Invalid Signature (401)
-              </button>
-            </div>
-          </div>
-
-          <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h4 className="text-sm font-semibold text-slate-900">Recent Webhook Receipts</h4>
-              <span className="text-xs text-slate-500 tabular-nums">{webhookEvents.length} events</span>
-            </div>
-            {webhookEvents.length === 0 ? (
-              <div className="p-8 text-center text-sm text-slate-500">
-                No webhook callbacks received yet. Trigger a sandbox test event above or settle a pending payout.
-              </div>
-            ) : (
+            <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-100 text-slate-500 font-medium">
-                      <th className="py-2.5 px-5">Event ID</th>
-                      <th className="py-2.5 px-4">Type</th>
-                      <th className="py-2.5 px-4">Idempotency Key</th>
-                      <th className="py-2.5 px-4">Outcome</th>
-                      <th className="py-2.5 px-5 text-right">Amount</th>
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-stone-50 border-b border-stone-200 text-stone-600">
+                    <tr>
+                      <th className="py-3 px-4 font-semibold">Player</th>
+                      <th className="py-3 px-3 font-semibold">Telegram / ID</th>
+                      <th className="py-3 px-3 font-semibold text-right">W / G</th>
+                      <th className="py-3 px-3 font-semibold text-right">Points</th>
+                      <th className="py-3 px-4 font-semibold text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {webhookEvents.map((ev, idx) => (
-                      <tr key={`${ev.eventId}-${idx}`} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-5 font-mono text-slate-800">{ev.eventId}</td>
-                        <td className="py-2.5 px-4 font-mono text-slate-600">{ev.eventType}</td>
-                        <td className="py-2.5 px-4 font-mono text-slate-600">{ev.idempotencyKey}</td>
-                        <td className="py-2.5 px-4 font-medium">
-                          <span
-                            className={
-                              ev.outcome === 'processed'
-                                ? 'text-emerald-700'
-                                : ev.outcome === 'duplicate_ignored'
-                                  ? 'text-amber-700'
-                                  : 'text-red-700'
-                            }
-                          >
-                            {ev.outcome === 'processed'
-                              ? 'Verified & Processed'
-                              : ev.outcome === 'duplicate_ignored'
-                                ? 'Duplicate Ignored'
-                                : 'Signature Rejected'}
-                          </span>
+                  <tbody className="divide-y divide-stone-100">
+                    {filteredPlayers.map((p) => (
+                      <tr key={p.playerId} className={p.banned ? 'bg-red-50/40' : ''}>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2.5">
+                            <PlayerAvatar name={p.name} photoUrl={p.photoUrl} size="sm" />
+                            <div>
+                              <div className="font-semibold text-stone-900">
+                                {p.name}{' '}
+                                {p.isOnline && <span className="text-emerald-600 font-bold">· Live</span>}
+                                {p.banned && <span className="text-red-600 font-bold">· Banned</span>}
+                              </div>
+                              {p.banReason && <div className="text-[11px] text-red-700">{p.banReason}</div>}
+                            </div>
+                          </div>
                         </td>
-                        <td className="py-2.5 px-5 text-right font-mono tabular-nums text-slate-900">
-                          {formatINR(ev.amount)}
+                        <td className="py-3 px-3 font-mono text-stone-600">
+                          <div>{p.username ? `@${p.username}` : '—'}</div>
+                          <div className="text-[11px] text-stone-400">{p.telegramId ? `TG ${p.telegramId}` : p.playerId}</div>
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-stone-700">
+                          {p.wins}/{p.games}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono font-bold tabular-nums text-blue-700">
+                          {p.points}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPointsTarget(p);
+                                setPointsValue(String(p.points));
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white text-stone-800 hover:bg-stone-50 font-semibold"
+                            >
+                              Points
+                            </button>
+                            {p.banned ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  runPost(
+                                    `unban-${p.playerId}`,
+                                    '/api/admin/players/ban',
+                                    { targetId: p.telegramId || p.playerId, banned: false, reason: '' },
+                                    `Unbanned ${p.name}.`,
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 font-semibold"
+                              >
+                                Unban
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBanTarget(p);
+                                  setBanReason('');
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 font-semibold inline-flex items-center gap-1"
+                              >
+                                <Ban className="w-3 h-3" />
+                                Ban
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )}
-          </section>
+            </div>
+          )}
         </div>
       )}
 
-      {/* AUDIT LOGS TAB */}
-      {subTab === 'audit' && (
-        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-            <h3 className="text-base font-semibold text-slate-900">Immutable Audit Logs</h3>
-            <input
-              type="text"
-              value={auditQuery}
-              onChange={(e) => setAuditQuery(e.target.value)}
-              placeholder="Filter logs..."
-              className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg w-52 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-            />
-          </div>
-          {filteredAudits.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-500">
-              No audit events recorded yet.
+      {/* GAME CONTROLS */}
+      {subTab === 'controls' && data && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+            <h2 className="text-base font-bold text-stone-900">Maintenance Mode per Game</h2>
+            <p className="text-xs text-stone-500">
+              Pause any game instantly — online matchmaking &amp; lobby buttons disable immediately for players.
+            </p>
+            <div className="divide-y divide-stone-100">
+              {GAME_CATALOG.map((g) => {
+                const disabled = data.config.disabledGames.includes(g.id);
+                return (
+                  <div key={g.id} className="py-3 flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-semibold text-stone-900">{g.title}</div>
+                      <div className={`text-xs ${disabled ? 'text-amber-700 font-medium' : 'text-emerald-700'}`}>
+                        {disabled ? 'Under Maintenance' : 'Live & Playable'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runPost(
+                          `toggle-${g.id}`,
+                          '/api/admin/config',
+                          { toggleGame: { game: g.id, disabled: !disabled } },
+                          `${g.title} is now ${!disabled ? 'under maintenance' : 'live'}.`,
+                        )
+                      }
+                      className={`min-h-[38px] px-4 rounded-xl text-xs font-bold border transition-colors ${
+                        disabled
+                          ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                          : 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      {disabled ? 'Bring Live' : 'Pause Game'}
+                    </button>
+                  </div>
+                );
+              })}
             </div>
+          </div>
+
+          <div className="space-y-5">
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <Megaphone className="w-4 h-4 text-blue-700" />
+                <h2 className="text-base font-bold text-stone-900">Global Live Announcement</h2>
+              </div>
+              <textarea
+                value={announcementDraft}
+                onChange={(e) => setAnnouncementDraft(e.target.value)}
+                rows={3}
+                maxLength={180}
+                placeholder="Example: Ludo Sunday Tournament starts at 8 PM IST!"
+                className="w-full p-3 rounded-xl border border-stone-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    runPost(
+                      'announce',
+                      '/api/admin/config',
+                      { announcement: announcementDraft.trim() || null },
+                      announcementDraft.trim() ? 'Global banner published!' : 'Banner cleared.',
+                    )
+                  }
+                  className="min-h-[40px] px-4 rounded-xl bg-blue-700 text-white text-xs font-bold hover:bg-blue-800 inline-flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Broadcast Banner
+                </button>
+                {data.config.announcement && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnnouncementDraft('');
+                      runPost('clear-announce', '/api/admin/config', { announcement: null }, 'Announcement cleared.');
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-stone-300 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <MessageSquareOff className="w-4 h-4 text-stone-600" />
+                  <div>
+                    <div className="text-sm font-bold text-stone-900">Room Chat</div>
+                    <div className="text-xs text-stone-500">
+                      {data.config.chatEnabled ? 'Players can chat inside rooms' : 'Paused by admin'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runPost(
+                      'toggle-chat',
+                      '/api/admin/config',
+                      { chatEnabled: !data.config.chatEnabled },
+                      `Room chat ${!data.config.chatEnabled ? 'enabled' : 'paused'}.`,
+                    )
+                  }
+                  className={`min-h-[38px] px-4 rounded-xl text-xs font-bold border ${
+                    data.config.chatEnabled
+                      ? 'bg-stone-100 border-stone-300 text-stone-800 hover:bg-stone-200'
+                      : 'bg-blue-700 border-blue-700 text-white'
+                  }`}
+                >
+                  {data.config.chatEnabled ? 'Pause Chat' : 'Enable Chat'}
+                </button>
+              </div>
+
+              <div className="border-t border-stone-100 pt-4 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold text-stone-900">Reset Leaderboard</div>
+                  <div className="text-xs text-stone-500">Clears all points, wins &amp; rankings.</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetLb(true)}
+                  className="min-h-[38px] px-4 rounded-xl text-xs font-bold border border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                >
+                  Reset All
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DATABASE & RECOVERY */}
+      {subTab === 'database' && data && bk && (
+        <div className="space-y-5">
+          {/* Status Card */}
+          <div className="bg-white border-2 border-stone-200 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-stone-900">Telegram Private Database Group</h2>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  Every snapshot is saved as a pinned JSON document inside your private Telegram group for crash recovery.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busyAction === 'ping'}
+                  onClick={() =>
+                    runPost('ping', '/api/admin/backup/test-ping', undefined, 'Test ping delivered to database group!')
+                  }
+                  className="min-h-[40px] px-3.5 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-stone-800 hover:bg-stone-50"
+                >
+                  {busyAction === 'ping' ? 'Pinging…' : 'Test Group Ping'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction === 'backup-now'}
+                  onClick={() =>
+                    runPost('backup-now', '/api/admin/backup/now', undefined, 'Snapshot sent & pinned in Telegram group!')
+                  }
+                  className="min-h-[40px] px-4 rounded-xl bg-blue-700 text-white text-xs font-bold hover:bg-blue-800 inline-flex items-center gap-1.5"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  {busyAction === 'backup-now' ? 'Sending…' : 'Backup & Pin Now'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl bg-stone-50 border border-stone-200 p-3">
+                <div className="text-stone-500">Bot Token</div>
+                <div className={`font-bold mt-0.5 ${data.telegramStatus.hasBotToken ? 'text-emerald-700' : 'text-red-600'}`}>
+                  {data.telegramStatus.hasBotToken ? 'Configured' : 'Missing'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-stone-50 border border-stone-200 p-3">
+                <div className="text-stone-500">Database Group ID</div>
+                <div className={`font-bold mt-0.5 ${bk.groupConfigured ? 'text-emerald-700' : 'text-red-600'}`}>
+                  {bk.groupConfigured ? bk.maskedGroupId : 'Missing'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-stone-50 border border-stone-200 p-3">
+                <div className="text-stone-500">Webhook Secret</div>
+                <div className={`font-bold mt-0.5 ${data.telegramStatus.hasWebhookSecret ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {data.telegramStatus.hasWebhookSecret ? 'Configured' : 'Missing'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-stone-50 border border-stone-200 p-3">
+                <div className="text-stone-500">TG Admin IDs</div>
+                <div className="font-bold mt-0.5 text-stone-900">{data.telegramStatus.adminIdsCount} allowed</div>
+              </div>
+            </div>
+
+            {/* Live snapshot counts */}
+            <div className="border-t border-stone-100 pt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-stone-600 tabular-nums">
+              <span>Live state:</span>
+              <strong>{bk.latestCounts.players ?? 0} players</strong>
+              <strong>{bk.latestCounts.leaderboard ?? 0} ranks</strong>
+              <strong>{bk.latestCounts.banned ?? 0} bans</strong>
+              <strong>{bk.latestCounts.botUsers ?? 0} bot users</strong>
+              <strong>{bk.latestCounts.botTasks ?? 0} tasks</strong>
+            </div>
+          </div>
+
+          {/* Scheduler + Download/Upload */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+              <h3 className="text-sm font-bold text-stone-900">Auto-Backup Scheduler</h3>
+              <p className="text-xs text-stone-500">
+                Automatically post silent snapshots to your Telegram database group on a schedule.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {[0, 15, 30, 60].map((min) => {
+                  const active = min === 0 ? !bk.autoBackup.enabled : bk.autoBackup.enabled && bk.autoBackup.intervalMinutes === min;
+                  return (
+                    <button
+                      key={min}
+                      type="button"
+                      onClick={() =>
+                        runPost(
+                          'auto-cfg',
+                          '/api/admin/backup/auto',
+                          { enabled: min > 0, intervalMinutes: min > 0 ? min : bk.autoBackup.intervalMinutes },
+                          min > 0 ? `Auto-backup set to every ${min} min.` : 'Auto-backup paused.',
+                        )
+                      }
+                      className={`min-h-[40px] px-4 rounded-xl text-xs font-bold border ${
+                        active
+                          ? 'bg-blue-700 text-white border-blue-700'
+                          : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
+                      }`}
+                    >
+                      {min === 0 ? 'Off' : `Every ${min}m`}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="text-xs text-stone-500 space-y-1">
+                <div>Last auto-backup: {bk.autoBackup.lastRunAt ? new Date(bk.autoBackup.lastRunAt).toLocaleString() : 'None yet'}</div>
+                {bk.autoBackup.enabled && bk.autoBackup.nextRunAt && (
+                  <div>Next run: {new Date(bk.autoBackup.nextRunAt).toLocaleString()}</div>
+                )}
+              </div>
+            </div>
+
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+              <h3 className="text-sm font-bold text-stone-900">Manual Export &amp; Crash Recovery</h3>
+              <p className="text-xs text-stone-500">
+                Download a local copy anytime, or upload any <code>playarena-backup-*.json</code> file from your Telegram group to recover after a crash.
+              </p>
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadBackup}
+                  disabled={busyAction === 'download'}
+                  className="min-h-[42px] px-4 rounded-xl border border-stone-300 bg-white text-stone-900 text-xs font-bold hover:bg-stone-50 inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-4 h-4" />
+                  Download JSON
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="min-h-[42px] px-4 rounded-xl bg-amber-500 text-stone-950 text-xs font-bold hover:bg-amber-400 inline-flex items-center gap-1.5"
+                >
+                  <Upload className="w-4 h-4" />
+                  Upload &amp; Restore JSON
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleFilePick}
+                  className="hidden"
+                />
+              </div>
+              {bk.lastRestore && (
+                <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                  Last restore: {new Date(bk.lastRestore.restoredAt).toLocaleString()} from {bk.lastRestore.source}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Backup History */}
+          <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3">
+            <h3 className="text-sm font-bold text-stone-900">Telegram Group Snapshots ({bk.history.length})</h3>
+            {bk.history.length === 0 ? (
+              <div className="text-xs text-stone-500 py-4 text-center">
+                No snapshots sent in this session yet. Click &ldquo;Backup &amp; Pin Now&rdquo; or run <code>/backup</code> inside your database group.
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100">
+                {bk.history.map((item) => (
+                  <div key={item.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-mono font-semibold text-stone-900 truncate">{item.filename}</div>
+                      <div className="text-stone-500">
+                        {new Date(item.exportedAt).toLocaleString()} · {item.triggeredBy}
+                        {item.messageId ? ` · Msg #${item.messageId}` : ''}
+                        {item.sizeBytes ? ` · ${Math.max(1, Math.round(item.sizeBytes / 1024))} KB` : ''}
+                      </div>
+                    </div>
+                    {item.fileId && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmTgRestore(item)}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-3 rounded-lg border border-blue-200 bg-blue-50 text-blue-800 font-semibold hover:bg-blue-100 shrink-0"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Restore
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Group Setup Guide */}
+          <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-5 space-y-2 text-xs text-blue-950 leading-relaxed">
+            <div className="font-bold text-sm">How to use your Private Telegram Group as the Database:</div>
+            <ol className="list-decimal pl-5 space-y-1">
+              <li>Create a private Telegram group and add your bot as an <strong>Admin</strong> (allow Pin Messages &amp; Send Documents).</li>
+              <li>Copy the group&apos;s numeric ID (starts with <code>-100</code>) and set <code>TELEGRAM_BACKUP_GROUP_ID</code> in Render Environment.</li>
+              <li>Set <code>TELEGRAM_ADMIN_IDS</code> (comma-separated numeric Telegram IDs) and <code>ADMIN_PANEL_KEY</code> in Render.</li>
+              <li>Type <code>/backup</code> anytime inside the group to save &amp; pin a JSON snapshot — if the server ever restarts or crashes, simply reply <code>/restore</code> to any backup file inside the group!</li>
+            </ol>
+          </div>
+        </div>
+      )}
+
+      {/* AUDIT LOG */}
+      {subTab === 'audit' && data && (
+        <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden">
+          <div className="p-4 border-b border-stone-200 flex items-center justify-between">
+            <h2 className="text-base font-bold text-stone-900">Audit Log ({data.auditLog.length})</h2>
+          </div>
+          {data.auditLog.length === 0 ? (
+            <div className="p-8 text-center text-sm text-stone-500">No admin actions recorded yet.</div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-100 text-slate-500 font-medium">
-                    <th className="py-2.5 px-5">Action</th>
-                    <th className="py-2.5 px-4">Summary</th>
-                    <th className="py-2.5 px-4">Actor</th>
-                    <th className="py-2.5 px-5 text-right">Time</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredAudits.map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-5 font-mono text-slate-800 whitespace-nowrap">{log.action}</td>
-                      <td className="py-2.5 px-4 text-slate-700">{log.summary}</td>
-                      <td className="py-2.5 px-4 text-slate-500">{log.actorEmail}</td>
-                      <td className="py-2.5 px-5 text-right text-slate-500 tabular-nums whitespace-nowrap">
-                        {formatDate(log.createdAt)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="divide-y divide-stone-100">
+              {data.auditLog.map((entry) => (
+                <div key={entry.id} className="px-4 py-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <div className="space-y-0.5">
+                    <span className="font-mono font-bold text-blue-800 mr-2">{entry.action}</span>
+                    <span className="text-stone-800">{entry.details}</span>
+                  </div>
+                  <div className="text-stone-500 shrink-0 tabular-nums">
+                    {entry.actor} · {new Date(entry.at).toLocaleTimeString()}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
-        </section>
+        </div>
       )}
 
-      {/* MULTI-ADMIN TAB */}
-      {subTab === 'admins' && (
-        <AdminsTab
-          user={user}
-          admins={admins}
-          onRefresh={onRefreshData}
-          onNotice={(tone, text) => setNotice({ tone, text })}
-        />
+      {/* IN-PAGE MODALS (no window.alert/confirm) */}
+      {noticeRoomId && (
+        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-stone-900">Send Room System Notice</h3>
+            <input
+              type="text"
+              value={noticeText}
+              onChange={(e) => setNoticeText(e.target.value)}
+              maxLength={140}
+              placeholder="Message shown to everyone in room"
+              className="w-full min-h-[42px] px-3 rounded-xl border border-stone-300 text-sm"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNoticeRoomId(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-stone-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = noticeRoomId;
+                  setNoticeRoomId(null);
+                  await runPost(`notice-${id}`, `/api/admin/rooms/${id}/notice`, { text: noticeText }, 'Notice sent to room.');
+                }}
+                disabled={!noticeText.trim()}
+                className="min-h-[38px] px-4 rounded-xl bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                Send
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
-      {/* BACKUP & RECOVERY TAB */}
-      {subTab === 'backup' && (
-        <BackupRecoveryTab
-          user={user}
-          onRefresh={onRefreshData}
-          onNotice={(tone, text) => setNotice({ tone, text })}
-        />
+      {banTarget && (
+        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-stone-900">Ban {banTarget.name}?</h3>
+            <p className="text-xs text-stone-600">
+              Immediately disconnects this player and blocks re-entry until unbanned.
+            </p>
+            <input
+              type="text"
+              value={banReason}
+              onChange={(e) => setBanReason(e.target.value)}
+              maxLength={120}
+              placeholder="Reason (optional)"
+              className="w-full min-h-[42px] px-3 rounded-xl border border-stone-300 text-sm"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBanTarget(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-stone-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const p = banTarget;
+                  setBanTarget(null);
+                  await runPost(
+                    `ban-${p.playerId}`,
+                    '/api/admin/players/ban',
+                    { targetId: p.telegramId || p.playerId, banned: true, reason: banReason },
+                    `Banned ${p.name}.`,
+                  );
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-red-600 text-white text-xs font-bold"
+              >
+                Confirm Ban
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pointsTarget && (
+        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-stone-900">Edit Points: {pointsTarget.name}</h3>
+            <input
+              type="number"
+              min={0}
+              max={100000}
+              value={pointsValue}
+              onChange={(e) => setPointsValue(e.target.value)}
+              className="w-full min-h-[42px] px-3 rounded-xl border border-stone-300 text-sm font-mono"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPointsTarget(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-stone-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const p = pointsTarget;
+                  setPointsTarget(null);
+                  await runPost(
+                    `pts-${p.playerId}`,
+                    '/api/admin/players/points',
+                    { playerId: p.playerId, points: Number(pointsValue) || 0 },
+                    `Updated points for ${p.name}.`,
+                  );
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-blue-700 text-white text-xs font-bold"
+              >
+                Save Points
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmResetLb && (
+        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-stone-900">Reset entire leaderboard?</h3>
+            <p className="text-xs text-stone-600">
+              This clears all player points, wins, and leaderboard ranks. Make sure you have backed up to the Telegram group first.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmResetLb(false)}
+                className="min-h-[38px] px-4 rounded-xl border border-stone-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  setConfirmResetLb(false);
+                  await runPost('reset-lb', '/api/admin/leaderboard/reset', undefined, 'Leaderboard cleared.');
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-red-600 text-white text-xs font-bold"
+              >
+                Yes, Reset
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingUpload && (
+        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-stone-900">Confirm JSON Restore</h3>
+            <div className="text-xs font-mono text-stone-600 truncate">{pendingUpload.filename}</div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              {Object.entries(pendingUpload.previewCounts).map(([k, v]) => (
+                <div key={k} className="rounded-lg bg-stone-50 border border-stone-200 px-3 py-2 flex justify-between">
+                  <span className="text-stone-600">{k}</span>
+                  <strong className="font-mono text-stone-900">{v}</strong>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingUpload(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-stone-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const snap = pendingUpload.snapshot;
+                  setPendingUpload(null);
+                  await runPost(
+                    'restore-upload',
+                    '/api/admin/backup/restore-upload',
+                    { snapshot: snap },
+                    'Crash recovery complete! State restored from JSON.',
+                  );
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-amber-500 text-stone-950 text-xs font-bold"
+              >
+                Confirm Restore
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmTgRestore && (
+        <div className="fixed inset-0 z-50 bg-stone-950/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-stone-900">Restore from Telegram Group?</h3>
+            <p className="text-xs text-stone-600">
+              Downloads <span className="font-mono font-semibold">{confirmTgRestore.filename}</span> directly from Telegram and restores players, rankings, bans, config &amp; bot state.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmTgRestore(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-stone-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fid = confirmTgRestore.fileId;
+                  setConfirmTgRestore(null);
+                  await runPost(
+                    'restore-tg',
+                    '/api/admin/backup/restore-telegram',
+                    { fileId: fid },
+                    'Restored from Telegram database group!',
+                  );
+                }}
+                className="min-h-[38px] px-4 rounded-xl bg-blue-700 text-white text-xs font-bold"
+              >
+                Restore Now
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -10,6 +10,9 @@ import {
   getPendingSubmissions,
   getUserWalletSummary,
   listAllTasks,
+  recordBotGroupAdded,
+  recordBotGroupRemoved,
+  registerBotUser,
   requestWithdrawal,
   reviewSubmission,
   setUserUpi,
@@ -22,11 +25,29 @@ import {
 import {
   answerCallbackQuery,
   editChatMessage,
+  escapeTelegramHtml,
+  getPublicAppUrl,
+  getTelegramBotId,
+  isAdminOrOwnerTelegramUser,
   isAuthorizedTelegramAdmin,
+  isOwnerTelegramUser,
   sendChatMessage,
+  sendChatMessageWithId,
   sendGroupMessage,
   type TelegramInlineButton,
 } from './telegram.ts';
+import {
+  recordIncomingGroupBackupFile,
+  restoreFromTelegramFileId,
+  runTelegramBackupNow,
+} from './backupStore.ts';
+import {
+  adminCleanFinishedRooms,
+  adminSetPlayerBan,
+  adminUpdateConfig,
+  getAdminOverviewSnapshot,
+} from './gameRooms.ts';
+import type { GameId } from '../src/gameTypes.ts';
 
 export interface BackupMetaSnapshot {
   exportedAt: string;
@@ -39,18 +60,305 @@ interface TelegramUpdateContext {
   getLatestBackup: () => BackupMetaSnapshot | null;
 }
 
-function getMenuKeyboard(lang: BotLang): string[][] {
-  if (lang === 'hi') {
+// Short dedupe window so Telegram firing both my_chat_member/chat_member & service messages never double-posts
+const recentEventKeys = new Map<string, number>();
+function shouldProcessOnce(key: string, windowMs = 15_000): boolean {
+  const now = Date.now();
+  const prev = recentEventKeys.get(key);
+  if (prev && now - prev < windowMs) return false;
+  recentEventKeys.set(key, now);
+  if (recentEventKeys.size > 400) {
+    for (const [k, ts] of recentEventKeys.entries()) {
+      if (now - ts > windowMs) recentEventKeys.delete(k);
+    }
+  }
+  return true;
+}
+
+function formatLogTimestamp(date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    return `${get('day')} ${get('month')} ${get('year')} • ${get('hour')}:${get('minute')}`;
+  } catch {
+    return date.toISOString().slice(0, 16).replace('T', ' • ');
+  }
+}
+
+function getFullName(person: Record<string, unknown>): string {
+  const name = [person.first_name, person.last_name]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join(' ')
+    .trim();
+  return name || (typeof person.username === 'string' ? `@${person.username}` : 'User');
+}
+
+function formatUserLinkHtml(person: Record<string, unknown>, fallbackName?: string): string {
+  const rawName = fallbackName || getFullName(person);
+  const safeName = escapeTelegramHtml(rawName.slice(0, 64));
+  const id = person.id !== undefined ? String(person.id).trim() : '';
+  if (/^\d+$/.test(id)) {
+    return `<a href="tg://user?id=${id}">${safeName}</a>`;
+  }
+  return safeName;
+}
+
+function formatUsernameText(usernameRaw: unknown): string {
+  if (typeof usernameRaw !== 'string') return 'N/A';
+  const clean = usernameRaw.replace(/^@/, '').trim();
+  return clean ? `@${escapeTelegramHtml(clean)}` : 'N/A';
+}
+
+function buildNewUserLogHtml(from: Record<string, unknown>, totalUsers: number): string {
+  const uid = String(from.id ?? '');
+  return [
+    `▶️ <b>ɴᴇᴡ ᴜꜱᴇʀ ꜱᴛᴀʀᴛᴇᴅ ʙᴏᴛ • #NEW_USER</b>`,
+    `<blockquote>👤 <b>ᴜꜱᴇʀ:</b> ${formatUserLinkHtml(from)}`,
+    `🆔 <b>ᴜꜱᴇʀ ɪᴅ:</b> <code>${escapeTelegramHtml(uid)}</code>`,
+    `🔗 <b>ᴜꜱᴇʀɴᴀᴍᴇ:</b> ${formatUsernameText(from.username)}`,
+    `📊 <b>ᴛᴏᴛᴀʟ ᴜꜱᴇʀꜱ:</b> ${totalUsers}`,
+    `📅 <b>ᴛɪᴍᴇ:</b> ${formatLogTimestamp()}</blockquote>`,
+  ].join('\n');
+}
+
+function buildGroupEventLogHtml(params: {
+  kind: 'added' | 'removed';
+  chatTitle: string;
+  chatId: string;
+  chatUsername?: string;
+  actor: Record<string, unknown>;
+  totalGroups: number;
+}): string {
+  const header =
+    params.kind === 'added'
+      ? `➕ <b>ʙᴏᴛ ᴀᴅᴅᴇᴅ ᴛᴏ ɢʀᴏᴜᴘ • #NEW_GROUP</b>`
+      : `🗑 <b>ʙᴏᴛ ʀᴇᴍᴏᴠᴇᴅ ꜰʀᴏᴍ ɢʀᴏᴜᴘ • #REMOVED_GROUP</b>`;
+  const actorLabel = params.kind === 'added' ? 'ᴀᴅᴅᴇᴅ ʙʏ' : 'ʀᴇᴍᴏᴠᴇᴅ ʙʏ';
+  const actorId = params.actor.id !== undefined ? String(params.actor.id) : 'N/A';
+  return [
+    header,
+    `<blockquote>👥 <b>ɢʀᴏᴜᴘ:</b> ${escapeTelegramHtml(params.chatTitle || 'Group')}`,
+    `🆔 <b>ɢʀᴏᴜᴘ ɪᴅ:</b> <code>${escapeTelegramHtml(params.chatId)}</code>`,
+    `🔗 <b>ᴜꜱᴇʀɴᴀᴍᴇ:</b> ${formatUsernameText(params.chatUsername)}`,
+    ``,
+    `👤 <b>${actorLabel}:</b> ${formatUserLinkHtml(params.actor)}`,
+    `🆔 <b>ᴜꜱᴇʀ ɪᴅ:</b> <code>${escapeTelegramHtml(actorId)}</code>`,
+    `📊 <b>ᴛᴏᴛᴀʟ ɢʀᴏᴜᴘꜱ:</b> ${params.totalGroups}`,
+    `📅 <b>ᴛɪᴍᴇ:</b> ${formatLogTimestamp()}</blockquote>`,
+  ].join('\n');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Sends ONE single message with inline emojis inside a Telegram HTML blockquote
+ * and animates it smoothly in-place via editMessageText (never spamming separate emoji messages).
+ */
+async function sendAnimatedAuraWelcome(
+  chatId: number | string,
+  chatTitle: string,
+  person: Record<string, unknown>,
+): Promise<void> {
+  const uid = String(person.id ?? '');
+  const isOwner = isOwnerTelegramUser(uid);
+  const roleShort = isOwner ? '👑 OWNER' : '🛡 ADMIN';
+  const roleTitle = isOwner ? '𝐒𝐔𝐏𝐑𝐄𝐌𝐄 𝐎𝐖𝐍𝐄𝐑' : '𝐁𝐎𝐓 𝐀𝐃𝐌𝐈𝐍';
+  const safeGroup = escapeTelegramHtml(chatTitle || 'this Group');
+  const userLink = formatUserLinkHtml(person);
+  const usernameText = formatUsernameText(person.username);
+  const timeText = formatLogTimestamp();
+
+  const frames: string[] = [
+    [
+      `✨ <b>━━━━━ ⚡️ ━━━━━</b> ✨`,
+      `<blockquote>⚡️ <b>ɪɴᴄᴏᴍɪɴɢ ᴀᴜʀᴀ ᴅᴇᴛᴇᴄᴛᴇᴅ…</b> ⚡️`,
+      `🌫 <i>ꜱᴛᴀɴᴅ ʙʏ… ᴀ ʟᴇɢᴇɴᴅ ɪꜱ ᴇɴᴛᴇʀɪɴɢ…</i> 🌫</blockquote>`,
+    ].join('\n'),
+    [
+      `🔥✨ <b>━━━ 👑 ᴀᴜʀᴀ ʀɪꜱɪɴɢ ━━━</b> ✨🔥`,
+      `<blockquote>⚡️⚡️ <b>ᴇɴᴇʀɢʏ ʟᴇᴠᴇʟ: 9999+</b> ⚡️⚡️`,
+      `${roleShort} <i><b>${escapeTelegramHtml(getFullName(person))}</b> ɪꜱ ꜱᴛᴇᴘᴘɪɴɢ ɪɴᴛᴏ <b>${safeGroup}</b>…</i> 🔥</blockquote>`,
+    ].join('\n'),
+    [
+      `👑🔥 <b>━━━ ⚡️ ᴛʜᴇ ʙᴏꜱꜱ ɪꜱ ʜᴇʀᴇ ⚡️ ━━━</b> 🔥👑`,
+      `<blockquote>💥✨ <b>ᴍᴀx ᴀᴜʀᴀ • ʀᴏʏᴀʟ ᴇɴᴛʀʏ</b> ✨💥`,
+      ``,
+      `👑 <b>ɴᴀᴍᴇ:</b> ${userLink}`,
+      `🔗 <b>ᴜꜱᴇʀɴᴀᴍᴇ:</b> ${usernameText}`,
+      `🆔 <b>ɪᴅ:</b> <code>${escapeTelegramHtml(uid)}</code>`,
+      ``,
+      `🔥 <i><b>ᴍᴀᴋᴇ ᴡᴀʏ… ʀᴇꜱᴘᴇᴄᴛ ᴛʜᴇ ᴛʜʀᴏɴᴇ!</b></i> 🔥</blockquote>`,
+    ].join('\n'),
+    [
+      `👑✨ <b>━━━ 🔥 𝐀𝐔𝐑𝐀 𝐄𝐍𝐓𝐑𝐘 🔥 ━━━</b> ✨👑`,
+      `<blockquote>⚡️💎 <b>${roleTitle} 𝐇𝐀𝐒 𝐀𝐑𝐑𝐈𝐕𝐄𝐃</b> 💎⚡️`,
+      ``,
+      `👑 <b>ɴᴀᴍᴇ:</b> ${userLink}`,
+      `🔗 <b>ᴜꜱᴇʀɴᴀᴍᴇ:</b> ${usernameText}`,
+      `🆔 <b>ᴜꜱᴇʀ ɪᴅ:</b> <code>${escapeTelegramHtml(uid)}</code>`,
+      `🛡️ <b>ʀᴀɴᴋ:</b> <b>${roleShort}</b>`,
+      `🏰 <b>ɢʀᴏᴜᴘ:</b> ${safeGroup}`,
+      `📅 <b>ᴛɪᴍᴇ:</b> ${timeText}`,
+      ``,
+      `🔥✨💫 <b>ᴡᴇʟᴄᴏᴍᴇ ᴛᴏ ᴛʜᴇ ᴀʀᴇɴᴀ</b> 💫✨🔥`,
+      `<i>— ᴛʜᴇ ᴡʜᴏʟᴇ ɢʀᴏᴜᴘ ᴊᴜꜱᴛ ɢᴏᴛ ᴀ ᴘᴏᴡᴇʀ ᴜᴘ —</i></blockquote>`,
+    ].join('\n'),
+  ];
+
+  const sent = await sendChatMessageWithId(chatId, frames[0], { parseMode: 'HTML' });
+  if (!sent.ok || !sent.messageId) return;
+  const msgId = sent.messageId;
+
+  // Animate remaining frames in-place without blocking webhook response
+  void (async () => {
+    for (let i = 1; i < frames.length; i++) {
+      await sleep(620);
+      const ok = await editChatMessage(chatId, msgId, frames[i], undefined, 'HTML');
+      if (!ok) break;
+    }
+  })().catch(() => {});
+}
+
+async function handleBotMembershipChange(update: Record<string, unknown>): Promise<void> {
+  const chat = (update.chat || {}) as Record<string, unknown>;
+  const from = (update.from || {}) as Record<string, unknown>;
+  const oldMember = (update.old_chat_member || {}) as Record<string, unknown>;
+  const newMember = (update.new_chat_member || {}) as Record<string, unknown>;
+  const chatType = typeof chat.type === 'string' ? chat.type : '';
+  const chatId = chat.id !== undefined ? String(chat.id) : '';
+  if (!chatId || (chatType !== 'group' && chatType !== 'supergroup')) return;
+
+  const oldStatus = String(oldMember.status || '');
+  const newStatus = String(newMember.status || '');
+  const wasIn = oldStatus === 'member' || oldStatus === 'administrator' || oldStatus === 'creator' || oldStatus === 'restricted';
+  const isNowIn = newStatus === 'member' || newStatus === 'administrator' || newStatus === 'creator' || newStatus === 'restricted';
+  const chatTitle = typeof chat.title === 'string' ? chat.title : `Group ${chatId}`;
+  const chatUsername = typeof chat.username === 'string' ? chat.username : undefined;
+
+  if (!wasIn && isNowIn) {
+    if (!shouldProcessOnce(`bot_add:${chatId}`)) return;
+    const { totalGroups } = recordBotGroupAdded({
+      chatId,
+      title: chatTitle,
+      username: chatUsername,
+      addedByName: getFullName(from),
+      addedById: from.id !== undefined ? String(from.id) : undefined,
+    });
+    await sendGroupMessage(
+      buildGroupEventLogHtml({
+        kind: 'added',
+        chatTitle,
+        chatId,
+        chatUsername,
+        actor: from,
+        totalGroups,
+      }),
+      { parseMode: 'HTML' },
+    );
+  } else if (wasIn && !isNowIn) {
+    if (!shouldProcessOnce(`bot_rem:${chatId}`)) return;
+    const { totalGroups } = recordBotGroupRemoved(chatId);
+    await sendGroupMessage(
+      buildGroupEventLogHtml({
+        kind: 'removed',
+        chatTitle,
+        chatId,
+        chatUsername,
+        actor: from,
+        totalGroups,
+      }),
+      { parseMode: 'HTML' },
+    );
+  }
+}
+
+async function handleChatMemberJoin(update: Record<string, unknown>): Promise<void> {
+  const chat = (update.chat || {}) as Record<string, unknown>;
+  const oldMember = (update.old_chat_member || {}) as Record<string, unknown>;
+  const newMember = (update.new_chat_member || {}) as Record<string, unknown>;
+  const userObj = (newMember.user || {}) as Record<string, unknown>;
+  const chatType = typeof chat.type === 'string' ? chat.type : '';
+  const chatId = chat.id !== undefined ? String(chat.id) : '';
+  const userId = userObj.id !== undefined ? String(userObj.id) : '';
+  if (!chatId || !userId || (chatType !== 'group' && chatType !== 'supergroup')) return;
+
+  const oldStatus = String(oldMember.status || '');
+  const newStatus = String(newMember.status || '');
+  const wasIn = oldStatus === 'member' || oldStatus === 'administrator' || oldStatus === 'creator' || oldStatus === 'restricted';
+  const isNowIn = newStatus === 'member' || newStatus === 'administrator' || newStatus === 'creator';
+  if (wasIn || !isNowIn) return;
+  if (userObj.is_bot === true) return;
+
+  if (isAdminOrOwnerTelegramUser(userId)) {
+    if (!shouldProcessOnce(`aura:${chatId}:${userId}`)) return;
+    const chatTitle = typeof chat.title === 'string' ? chat.title : `Group ${chatId}`;
+    await sendAnimatedAuraWelcome(chatId, chatTitle, userObj);
+  }
+}
+
+function getMenuKeyboard(_lang: BotLang): string[][] {
+  return [
+    ['🎲 Play Ludo', '🎯 Play Carrom'],
+    ['🕹 All Games', '👤 My Profile'],
+    ['🌐 Language', '❓ Help'],
+  ];
+}
+
+function buildGameMiniAppButtons(gameFilter?: string): TelegramInlineButton[][] {
+  const baseUrl = getPublicAppUrl();
+  if (!baseUrl || !baseUrl.startsWith('https://')) {
+    return [];
+  }
+  const makeUrl = (game?: string) => (game ? `${baseUrl}?game=${encodeURIComponent(game)}` : baseUrl);
+  if (gameFilter === 'ludo') {
     return [
-      ['📋 Claim Task', '⏱ Status'],
-      ['👤 Profile', '💰 Wallet'],
-      ['🌐 Language', '❓ Help'],
+      [{ text: '🎲 Play Ludo Now (Inside Telegram)', web_app: { url: makeUrl('ludo') } }],
+      [
+        { text: '🎯 Carrom', web_app: { url: makeUrl('carrom') } },
+        { text: '🕹 All Games', web_app: { url: makeUrl() } },
+      ],
+    ];
+  }
+  if (gameFilter === 'carrom') {
+    return [
+      [{ text: '🎯 Play Carrom Now (Inside Telegram)', web_app: { url: makeUrl('carrom') } }],
+      [
+        { text: '🎲 Ludo', web_app: { url: makeUrl('ludo') } },
+        { text: '🕹 All Games', web_app: { url: makeUrl() } },
+      ],
     ];
   }
   return [
-    ['📋 Claim Task', '⏱ Status'],
-    ['👤 Profile', '💰 Wallet'],
-    ['🌐 Language', '❓ Help'],
+    [{ text: '🎲 Play Ludo Classic', web_app: { url: makeUrl('ludo') } }],
+    [
+      { text: '🎯 Carrom Board', web_app: { url: makeUrl('carrom') } },
+      { text: '🐍 Snakes & Ladders', web_app: { url: makeUrl('snakes') } },
+    ],
+    [
+      { text: '🔴 Connect 4', web_app: { url: makeUrl('connect4') } },
+      { text: '❌ Tic-Tac-Toe', web_app: { url: makeUrl('tictactoe') } },
+    ],
+    [{ text: '🕹 Open PlayArena Lobby', web_app: { url: makeUrl() } }],
+  ];
+}
+
+function formatTelegramIdentityBlock(from: Record<string, unknown>, user: BotUserProfile): string[] {
+  const usernameRaw = typeof from.username === 'string' ? from.username.replace(/^@/, '').trim() : '';
+  const usernameLine = usernameRaw ? `@${usernameRaw}` : 'Not set';
+  return [
+    `👤 Player: ${user.displayName}`,
+    `🔗 Username: ${usernameLine}`,
+    `🆔 User ID: ${user.userId}`,
   ];
 }
 
@@ -150,9 +458,12 @@ function buildWalletText(user: BotUserProfile): string {
 
 function normalizeButtonCommand(rawText: string): string {
   const t = rawText.trim().toLowerCase();
+  if (t.includes('play ludo')) return '/ludo';
+  if (t.includes('play carrom')) return '/carrom';
+  if (t.includes('all games')) return '/games';
+  if (t.includes('my profile') || t === '👤 profile' || t === 'profile') return '/profile';
   if (t.includes('claim task')) return '/claim';
   if (t === '⏱ status' || t === 'status') return '/status';
-  if (t === '👤 profile' || t === 'profile') return '/profile';
   if (t === '💰 wallet' || t === 'wallet') return '/wallet';
   if (t === '🌐 language' || t === 'language') return '/lang';
   if (t === '❓ help' || t === 'help') return '/help';
@@ -375,6 +686,18 @@ export async function handleTelegramWebhookUpdate(
     return;
   }
 
+  // Bot added / removed from group (most reliable Telegram event)
+  if (body.my_chat_member && typeof body.my_chat_member === 'object') {
+    await handleBotMembershipChange(body.my_chat_member as Record<string, unknown>);
+    return;
+  }
+
+  // Owner / Admin entered group (chat_member update)
+  if (body.chat_member && typeof body.chat_member === 'object') {
+    await handleChatMemberJoin(body.chat_member as Record<string, unknown>);
+    return;
+  }
+
   const message = body.message as Record<string, unknown> | undefined;
   const rawText = typeof message?.text === 'string' ? message.text.trim() : '';
   const from = (message?.from || {}) as Record<string, unknown>;
@@ -383,9 +706,10 @@ export async function handleTelegramWebhookUpdate(
   const fromId = from.id;
   const chatId = chat.id;
   const chatType = typeof chat.type === 'string' ? chat.type : '';
+  const chatTitle = typeof chat.title === 'string' ? chat.title : `Group ${String(chatId)}`;
+  const chatUsername = typeof chat.username === 'string' ? chat.username : undefined;
 
   if (
-    !rawText ||
     fromId === undefined ||
     chatId === undefined ||
     !/^-?\d+$/.test(String(chatId)) ||
@@ -394,8 +718,89 @@ export async function handleTelegramWebhookUpdate(
     return;
   }
 
+  const botId = getTelegramBotId();
+
+  // Fallback service message: members joining a group (handles bot added OR Owner/Admin entering)
+  if (Array.isArray(message?.new_chat_members) && (chatType === 'group' || chatType === 'supergroup')) {
+    for (const rawMember of message.new_chat_members as Array<Record<string, unknown>>) {
+      const mId = rawMember?.id !== undefined ? String(rawMember.id) : '';
+      if (!mId) continue;
+      if (botId && mId === botId) {
+        if (shouldProcessOnce(`bot_add:${String(chatId)}`)) {
+          const { totalGroups } = recordBotGroupAdded({
+            chatId: String(chatId),
+            title: chatTitle,
+            username: chatUsername,
+            addedByName: getFullName(from),
+            addedById: String(fromId),
+          });
+          await sendGroupMessage(
+            buildGroupEventLogHtml({
+              kind: 'added',
+              chatTitle,
+              chatId: String(chatId),
+              chatUsername,
+              actor: from,
+              totalGroups,
+            }),
+            { parseMode: 'HTML' },
+          );
+        }
+      } else if (!rawMember.is_bot && isAdminOrOwnerTelegramUser(mId)) {
+        if (shouldProcessOnce(`aura:${String(chatId)}:${mId}`)) {
+          await sendAnimatedAuraWelcome(String(chatId), chatTitle, rawMember);
+        }
+      }
+    }
+  }
+
+  // Fallback service message: bot removed from a group
+  const leftMember = message?.left_chat_member as Record<string, unknown> | undefined;
+  if (leftMember && (chatType === 'group' || chatType === 'supergroup')) {
+    const leftId = leftMember.id !== undefined ? String(leftMember.id) : '';
+    if (botId && leftId === botId && shouldProcessOnce(`bot_rem:${String(chatId)}`)) {
+      const { totalGroups } = recordBotGroupRemoved(String(chatId));
+      await sendGroupMessage(
+        buildGroupEventLogHtml({
+          kind: 'removed',
+          chatTitle,
+          chatId: String(chatId),
+          chatUsername,
+          actor: from,
+          totalGroups,
+        }),
+        { parseMode: 'HTML' },
+      );
+    }
+  }
+
+  // Track any .json backup document uploaded inside the authorized private backup group
+  const doc = message?.document as Record<string, unknown> | undefined;
+  if (doc && isAuthorizedTelegramAdmin(String(fromId), String(chatId))) {
+    const fileId = typeof doc.file_id === 'string' ? doc.file_id : '';
+    const fileName = typeof doc.file_name === 'string' ? doc.file_name : 'backup.json';
+    const fileSize = typeof doc.file_size === 'number' ? doc.file_size : undefined;
+    const msgId = typeof message?.message_id === 'number' ? message.message_id : undefined;
+    if (fileId && fileName.toLowerCase().endsWith('.json')) {
+      recordIncomingGroupBackupFile(fileId, fileName, msgId, fileSize);
+      await sendGroupMessage(
+        `📦 Backup file indexed for crash recovery:\n${fileName}\nReply /restore to this message anytime to restore it.`,
+      );
+    }
+    if (!rawText) return;
+  }
+
+  if (!rawText) {
+    return;
+  }
+
   const displayName = [from.first_name, from.last_name].filter((v) => typeof v === 'string').join(' ').trim();
-  const user = getOrCreateBotUser(String(fromId), String(chatId), displayName || undefined);
+  const { user, isNew, totalUsers } = registerBotUser(String(fromId), String(chatId), displayName || undefined);
+  if (isNew && from.is_bot !== true) {
+    if (shouldProcessOnce(`new_user:${String(fromId)}`, 60_000)) {
+      await sendGroupMessage(buildNewUserLogHtml(from, totalUsers), { parseMode: 'HTML' });
+    }
+  }
   const normalized = normalizeButtonCommand(rawText);
 
   // Allow replying directly with the 6-digit sandbox code when a task is active
@@ -425,64 +830,99 @@ export async function handleTelegramWebhookUpdate(
   const cmd = cmdPart.split('@')[0].toLowerCase();
   const isAdminInGroup = isAuthorizedTelegramAdmin(String(fromId), String(chatId));
 
-  if (cmd === '/start' || cmd === '/help') {
+  const directGameCmds = new Map<string, { id: string; label: string }>([
+    ['/ludo', { id: 'ludo', label: 'Ludo Classic' }],
+    ['/carrom', { id: 'carrom', label: 'Carrom Board' }],
+    ['/snakes', { id: 'snakes', label: 'Snakes & Ladders' }],
+    ['/connect4', { id: 'connect4', label: 'Connect 4' }],
+    ['/tictactoe', { id: 'tictactoe', label: 'Tic-Tac-Toe' }],
+  ]);
+
+  if (directGameCmds.has(cmd)) {
+    const info = directGameCmds.get(cmd)!;
+    const buttons = buildGameMiniAppButtons(info.id === 'ludo' || info.id === 'carrom' ? info.id : undefined);
+    const baseUrl = getPublicAppUrl();
+    if (buttons.length > 0) {
+      await sendChatMessage(
+        chatId as number,
+        [
+          `🎮 ${info.label} — PlayArena`,
+          ...formatTelegramIdentityBlock(from, user),
+          '',
+          user.lang === 'hi'
+            ? 'Neeche button dabao — game seedha Telegram ke andar open hoga aur aapki photo, @username & User ID auto-fetch ho jayegi!'
+            : 'Tap below to launch the game directly inside Telegram with your profile picture, @username & User ID automatically loaded!',
+        ].join('\n'),
+        { inlineKeyboard: buttons },
+      );
+    } else {
+      await sendChatMessage(
+        chatId as number,
+        baseUrl
+          ? `Game link requires HTTPS. Current APP_URL: ${baseUrl}`
+          : 'Mini App link not configured yet. Set APP_URL=https://jgcyv.onrender.com in your Render Environment Variables.',
+        { replyKeyboard: getMenuKeyboard(user.lang) },
+      );
+    }
+    return;
+  }
+
+  if (cmd === '/start' || cmd === '/help' || cmd === '/play' || cmd === '/games') {
     if (isAdminInGroup) {
       await sendGroupMessage(
         [
-          'TaskDesk Admin Group Commands:',
-          '/stats — Live bot queue & latest backup counts',
-          '/tasks — List active bot tasks',
-          '/pending — List submissions waiting for review',
-          '/addtask Title | Instructions | 5 — Add a new task directly',
-          '/approve SUB-1001 — Approve submission & credit wallet',
-          '/reject SUB-1001 — Reject submission',
-          '/backup — Backup guide',
-          '/restore — Recovery guide',
-          '/admins — Server admin email count',
+          '🛡 PlayArena Database & Admin Group Commands:',
+          '/backup — Save & pin live JSON snapshot to this group',
+          '/restore — Restore latest backup (or reply /restore to any .json file)',
+          '/stats — Live PlayArena + Bot + Groups + Backup stats',
+          '/testaura — Preview animated Owner/Admin Aura welcome',
+          '/announce <msg> — Show live banner in app (/announce off to clear)',
+          '/maintenance <game> <on|off> — Toggle ludo/carrom/snakes/connect4/tictactoe',
+          '/ban <id> [reason] — Ban & kick player',
+          '/unban <id> — Unban player',
+          '/closerooms — Clean finished rooms',
+          '/tasks · /pending · /addtask · /approve · /reject · /admins',
         ].join('\n'),
       );
       return;
     }
 
-    const stats = getBotStats();
+    const buttons = buildGameMiniAppButtons();
+    const idLines = formatTelegramIdentityBlock(from, user);
     const welcome =
       user.lang === 'hi'
         ? [
-            `Namaste ${user.displayName}! TaskDesk Bot mein swagat hai.`,
-            `Ab sab kuch seedha yahin Telegram bot mein chalega — koi website link nahi kholna padega.`,
+            `🎲 PlayArena mein swagat hai, ${user.displayName}!`,
             '',
-            `Open tasks: ${stats.openTasks} · Reward: ₹5 per approved task`,
+            ...idLines,
             '',
-            'Commands:',
-            '/task — Naya task assign karo',
-            '/verify <code> — Active task ka sandbox code submit karo',
-            '/status — Live timer aur submission status',
-            '/wallet — Balance, ledger & /upi /withdraw',
-            '/profile — Member ID & stats',
-            '/lang — English ↔ Hinglish',
+            'Neeche kisi bhi button pe tap karo — Ludo, Carrom aur baaki games seedha Telegram ke andar hi open honge!',
+            'Aapki Telegram Profile Picture, @username aur User ID automatic fetch ho jayegi.',
             '',
-            'Note: Kabhi real password, Gmail ya personal OTP share mat karo.',
+            'Commands: /ludo · /carrom · /snakes · /connect4 · /tictactoe · /profile',
           ].join('\n')
         : [
-            `Welcome ${user.displayName} to TaskDesk Bot!`,
-            'Claim and complete internal micro-tasks right here inside Telegram — no external website required.',
+            `🎲 Welcome to PlayArena, ${user.displayName}!`,
             '',
-            `Open tasks: ${stats.openTasks} · Reward: ₹5 per approved task`,
+            ...idLines,
             '',
-            'Commands:',
-            '/task — Assign the next available task',
-            '/verify <code> — Submit the 6-digit sandbox code',
-            '/status — Live timer & submission status',
-            '/wallet — Balance, ledger, /upi & /withdraw',
-            '/profile — Member ID & stats',
-            '/lang — Switch English ↔ Hinglish',
+            'Tap any button below to launch Ludo, Carrom, and classic multiplayer games directly inside Telegram.',
+            'Your profile picture, @username, and User ID sync automatically inside the game.',
             '',
-            'Note: Never share real passwords, emails, or personal OTPs.',
+            'Commands: /ludo · /carrom · /snakes · /connect4 · /tictactoe · /profile',
           ].join('\n');
 
-    await sendChatMessage(chatId as number, welcome, {
-      replyKeyboard: getMenuKeyboard(user.lang),
-    });
+    if (buttons.length > 0) {
+      await sendChatMessage(chatId as number, welcome, {
+        inlineKeyboard: buttons,
+      });
+    } else {
+      await sendChatMessage(
+        chatId as number,
+        `${welcome}\n\nNote: Set APP_URL=https://jgcyv.onrender.com in Render Environment to enable the Play Mini App buttons.`,
+        { replyKeyboard: getMenuKeyboard(user.lang) },
+      );
+    }
     return;
   }
 
@@ -595,19 +1035,18 @@ export async function handleTelegramWebhookUpdate(
   }
 
   if (cmd === '/profile') {
-    const w = getUserWalletSummary(user.userId);
+    const buttons = buildGameMiniAppButtons();
     await sendChatMessage(
       chatId as number,
       [
-        `👤 ${user.displayName}`,
-        `Telegram ID: ${user.userId}`,
-        `Language: ${user.lang === 'hi' ? 'Hinglish' : 'English'}`,
-        `UPI ID: ${user.upiId || 'Not set'}`,
-        `Approved Tasks: ${w.approvedCount}`,
-        `Pending Review: ${w.pendingCount}`,
-        `Approved Balance: ₹${w.approvedBalance}`,
+        ...formatTelegramIdentityBlock(from, user),
+        `🌐 Language: ${user.lang === 'hi' ? 'Hinglish' : 'English'}`,
+        '',
+        user.lang === 'hi'
+          ? 'Game open karte hi aapki photo, @username aur User ID auto-load ho jati hai.'
+          : 'Your Telegram avatar, @username, and User ID load automatically when you open the game.',
       ].join('\n'),
-      { replyKeyboard: getMenuKeyboard(user.lang) },
+      buttons.length > 0 ? { inlineKeyboard: buttons } : { replyKeyboard: getMenuKeyboard(user.lang) },
     );
     return;
   }
@@ -635,6 +1074,12 @@ export async function handleTelegramWebhookUpdate(
     '/backup',
     '/restore',
     '/admins',
+    '/announce',
+    '/maintenance',
+    '/ban',
+    '/unban',
+    '/closerooms',
+    '/testaura',
   ]);
 
   if (adminCommands.has(cmd)) {
@@ -648,25 +1093,27 @@ export async function handleTelegramWebhookUpdate(
       return;
     }
 
+    if (cmd === '/testaura') {
+      await sendAnimatedAuraWelcome(String(chatId), chatTitle, from);
+      return;
+    }
+
     if (cmd === '/stats') {
       const s = getBotStats();
+      const g = getAdminOverviewSnapshot();
       const latest = ctx.getLatestBackup();
       const lines = [
-        '📊 TaskDesk Bot Live Stats:',
-        `Members: ${s.users}`,
-        `Open Tasks: ${s.openTasks}/${s.totalTasks}`,
-        `Active Claims: ${s.activeClaims}`,
-        `Pending Reviews: ${s.pendingReviews}`,
-        `Approved Submissions: ${s.approvedSubmissions}`,
-        `Withdrawal Requests: ${s.withdrawals}`,
+        '📊 PlayArena Live Stats:',
+        `Online Players: ${g.onlinePlayers} | Registered: ${g.registeredPlayers}`,
+        `Rooms: ${g.playingRooms} playing, ${g.waitingRooms} waiting, ${g.finishedRooms} finished`,
+        `Leaderboard: ${g.leaderboardCount} | Banned: ${g.bannedCount} | Maintenance: ${g.disabledGamesCount}`,
+        '',
+        '🤖 Bot Queue & Logs Stats:',
+        `Users: ${s.users} | Groups: ${s.groups} | Open Tasks: ${s.openTasks}/${s.totalTasks}`,
+        `Active Claims: ${s.activeClaims} | Pending: ${s.pendingReviews} | Approved: ${s.approvedSubmissions}`,
       ];
       if (latest) {
-        const c = latest.counts;
-        lines.push(
-          '',
-          `Latest Web Backup (${latest.exportedAt}):`,
-          `Tasks: ${c.tasks ?? 0} | Subs: ${c.submissions ?? 0} | Ledger: ${c.ledger ?? 0} | Payouts: ${c.withdrawals ?? 0}`,
-        );
+        lines.push('', `💾 Latest Backup: ${latest.exportedAt}`);
       }
       await sendGroupMessage(lines.join('\n'));
       return;
@@ -736,22 +1183,96 @@ export async function handleTelegramWebhookUpdate(
     }
 
     if (cmd === '/backup') {
-      await sendGroupMessage(
-        'To save a full web snapshot to this group, open Admin Panel -> Backup & Recovery -> Send Backup to Group (or Download JSON).',
-      );
+      const res = await runTelegramBackupNow(`TG-Admin-${fromId}`, { pin: true, source: 'telegram_cmd' });
+      if (!res.ok || !res.entry) {
+        await sendGroupMessage(`❌ Backup failed: ${res.error || 'Unknown error'}`);
+      } else {
+        await sendGroupMessage(
+          `✅ Backup saved & pinned!\nFile: ${res.entry.filename}\nMessage ID: ${res.entry.messageId ?? '?'}\nSize: ${Math.round((res.entry.sizeBytes || 0) / 1024)} KB`,
+        );
+      }
       return;
     }
 
     if (cmd === '/restore') {
-      await sendGroupMessage(
-        'Crash Recovery: Download the latest taskdesk-backup-*.json file from this group, open Admin Panel -> Backup & Recovery -> Restore from JSON, preview counts, and click Confirm Restore.',
-      );
+      const replyMsg = message?.reply_to_message as Record<string, unknown> | undefined;
+      const replyDoc = replyMsg?.document as Record<string, unknown> | undefined;
+      const targetFileId = typeof replyDoc?.file_id === 'string' ? replyDoc.file_id : undefined;
+      const res = await restoreFromTelegramFileId(targetFileId, `TG-Admin-${fromId}`);
+      if (!res.ok) {
+        await sendGroupMessage(`❌ Restore failed: ${res.error}`);
+      } else {
+        const rc = res.restoredCounts;
+        await sendGroupMessage(
+          [
+            `✅ Crash Recovery Complete!`,
+            `Source: ${res.filename}`,
+            `Players: ${rc.players ?? 0} | Ranks: ${rc.leaderboard ?? 0} | Bans: ${rc.banned ?? 0}`,
+            `Bot Users: ${rc.botUsers ?? 0} | Tasks: ${rc.botTasks ?? 0} | Subs: ${rc.botSubmissions ?? 0}`,
+          ].join('\n'),
+        );
+      }
+      return;
+    }
+
+    if (cmd === '/announce') {
+      if (!args) {
+        await sendGroupMessage('Usage: /announce Tournament starts at 8 PM! (or /announce off)');
+        return;
+      }
+      const next = args.toLowerCase() === 'off' || args.toLowerCase() === 'clear' ? null : args;
+      adminUpdateConfig({ announcement: next }, `TG-Admin-${fromId}`);
+      await sendGroupMessage(next ? `📢 Live banner set: ${next}` : '📢 Live banner cleared.');
+      return;
+    }
+
+    if (cmd === '/maintenance') {
+      const parts = args.trim().split(/\s+/);
+      const game = (parts[0] || '').toLowerCase() as GameId;
+      const mode = (parts[1] || '').toLowerCase();
+      const valid = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+      if (!valid.has(game) || (mode !== 'on' && mode !== 'off')) {
+        await sendGroupMessage('Usage: /maintenance ludo on|off (games: ludo, carrom, snakes, connect4, tictactoe)');
+        return;
+      }
+      adminUpdateConfig({ toggleGame: { game, disabled: mode === 'on' } }, `TG-Admin-${fromId}`);
+      await sendGroupMessage(`🛠 ${game.toUpperCase()} is now ${mode === 'on' ? 'UNDER MAINTENANCE' : 'LIVE'}.`);
+      return;
+    }
+
+    if (cmd === '/ban') {
+      const parts = args.trim().split(/\s+/);
+      const target = parts[0] || '';
+      const reason = parts.slice(1).join(' ') || 'Banned via Telegram group';
+      if (!target) {
+        await sendGroupMessage('Usage: /ban <playerId-or-tgId> [reason]');
+        return;
+      }
+      const res = adminSetPlayerBan(target, true, reason, `TG-Admin-${fromId}`);
+      await sendGroupMessage(`🚫 Banned ${target} (${res.kicked} active connection kicked).`);
+      return;
+    }
+
+    if (cmd === '/unban') {
+      const target = args.trim().split(/\s+/)[0] || '';
+      if (!target) {
+        await sendGroupMessage('Usage: /unban <playerId-or-tgId>');
+        return;
+      }
+      adminSetPlayerBan(target, false, '', `TG-Admin-${fromId}`);
+      await sendGroupMessage(`✅ Unbanned ${target}.`);
+      return;
+    }
+
+    if (cmd === '/closerooms') {
+      const removed = adminCleanFinishedRooms(`TG-Admin-${fromId}`);
+      await sendGroupMessage(`🧹 Cleaned ${removed} finished rooms.`);
       return;
     }
 
     if (cmd === '/admins') {
       await sendGroupMessage(
-        `Configured server admin emails: ${ctx.adminEmailCount}. Manage multiple Firestore admins inside Admin Panel -> Admins.`,
+        `Configured server admin emails: ${ctx.adminEmailCount}. Multi-mode Admin Panel auth supports Firebase, Telegram Admin IDs, and ADMIN_PANEL_KEY.`,
       );
       return;
     }

@@ -1,203 +1,554 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { Code2, LogOut, MessageSquare, Shield, Wallet } from 'lucide-react';
-import { auth, googleProvider, testConnection } from './lib/firebase';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  checkUserIsAdmin,
-  computeWalletSummary,
-  ensureUserProfile,
-  loadAdmins,
-  loadAuditLogs,
-  loadLedger,
-  loadPlatformSettings,
-  loadSubmissions,
-  loadTasks,
-  loadWithdrawals,
-  updateUserPreferences,
-} from './lib/dataService';
-import type {
-  AdminRecord,
-  AppSettings,
-  AppTab,
-  AuditLogRecord,
-  LanguageCode,
-  LedgerEntryRecord,
-  SubmissionRecord,
-  TaskRecord,
-  UserProfile,
-  VerificationChallenge,
-  WithdrawalRecord,
-} from './types';
-import { ErrorBoundary } from './components/ErrorBoundary';
-import { BotConsole } from './components/BotConsole';
-import { WalletView } from './components/WalletView';
+  ArrowLeft,
+  Gamepad2,
+  ListOrdered,
+  Megaphone,
+  Radio,
+  ShieldCheck,
+  UserCircle2,
+  Zap,
+} from 'lucide-react';
+import {
+  getGameMeta,
+  type GameId,
+  type LobbySnapshot,
+  type LocalPlayerProfile,
+  type PlayMode,
+  type RoomActionEvent,
+  type RoomChatMessage,
+  type RoomPlayer,
+  type RoomSummary,
+} from './gameTypes';
+import { fetchLobbyRest, gameSocket, type ConnectionState } from './lib/gameSocket';
+import { setSoundEnabled } from './lib/sound';
+import {
+  initTelegramMiniAppUI,
+  isInsideTelegramMiniApp,
+  syncTelegramProfile,
+} from './lib/telegramWebApp';
+import { PlayerAvatar } from './components/PlayerAvatar';
+import { GameLobby } from './components/GameLobby';
+import {
+  LeaderboardView,
+  ProfileView,
+  RoomChatBox,
+  RoomsView,
+  WaitingRoomPanel,
+} from './components/RoomPanels';
+import { LudoGame } from './games/LudoGame';
+import { CarromGame } from './games/CarromGame';
+import { SnakesGame } from './games/SnakesGame';
+import { Connect4Game } from './games/Connect4Game';
+import { TicTacToeGame } from './games/TicTacToeGame';
 import { AdminPanel } from './components/AdminPanel';
-import { SchemaApiView } from './components/SchemaApiView';
 
-const DEFAULT_SETTINGS: AppSettings = {
-  defaultRewardAmount: 5,
-  minWithdrawalAmount: 10,
-  defaultExpirySeconds: 300,
-  supportContact: '@taskdesk_support',
-};
+type ViewTab = 'lobby' | 'rooms' | 'leaderboard' | 'profile' | 'admin';
 
-function TaskDeskApp() {
-  const [activeTab, setActiveTab] = useState<AppTab>('bot');
-  const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [isAdmin, setIsAdmin] = useState(false);
-  const [admins, setAdmins] = useState<AdminRecord[]>([]);
+const PROFILE_KEY = 'playarena_profile_v1';
 
-  const [tasks, setTasks] = useState<TaskRecord[]>([]);
-  const [submissions, setSubmissions] = useState<SubmissionRecord[]>([]);
-  const [ledger, setLedger] = useState<LedgerEntryRecord[]>([]);
-  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [bannerError, setBannerError] = useState<string | null>(null);
-  const [activeSubId, setActiveSubId] = useState<string | null>(null);
-  const [challenges, setChallenges] = useState<Record<string, VerificationChallenge>>({});
-
-  useEffect(() => {
-    testConnection();
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      if (nextUser) {
-        try {
-          const [prof, adminFlag] = await Promise.all([
-            ensureUserProfile(nextUser),
-            checkUserIsAdmin(nextUser),
-          ]);
-          setProfile(prof);
-          setIsAdmin(adminFlag);
-        } catch (err) {
-          setBannerError(
-            err instanceof Error ? err.message : 'Unable to load user profile.',
-          );
-          setIsAdmin(false);
-        } finally {
-          setAuthReady(true);
-        }
-      } else {
-        setProfile(null);
-        setIsAdmin(false);
-        setAdmins([]);
-        setSubmissions([]);
-        setLedger([]);
-        setWithdrawals([]);
-        setAuditLogs([]);
-        setActiveSubId(null);
-        setChallenges({});
-        setAuthReady(true);
+function loadOrCreateProfile(): LocalPlayerProfile {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LocalPlayerProfile>;
+      if (parsed.id && parsed.name) {
+        return {
+          id: parsed.id,
+          name: parsed.name,
+          wins: typeof parsed.wins === 'number' ? parsed.wins : 0,
+          games: typeof parsed.games === 'number' ? parsed.games : 0,
+          streak: typeof parsed.streak === 'number' ? parsed.streak : 0,
+          soundEnabled: parsed.soundEnabled !== false,
+          telegramId: typeof parsed.telegramId === 'string' ? parsed.telegramId : undefined,
+          username: typeof parsed.username === 'string' ? parsed.username : undefined,
+          firstName: typeof parsed.firstName === 'string' ? parsed.firstName : undefined,
+          lastName: typeof parsed.lastName === 'string' ? parsed.lastName : undefined,
+          photoUrl: typeof parsed.photoUrl === 'string' ? parsed.photoUrl : undefined,
+          isTelegramVerified: Boolean(parsed.isTelegramVerified),
+        };
       }
-    });
-    return unsub;
+    }
+  } catch {
+    // Ignore storage issues
+  }
+  const suffix = String(Math.floor(1000 + Math.random() * 9000));
+  const created: LocalPlayerProfile = {
+    id: `PL-${Date.now().toString(36).toUpperCase()}-${suffix}`,
+    name: `Player-${suffix}`,
+    wins: 0,
+    games: 0,
+    streak: 0,
+    soundEnabled: true,
+  };
+  try {
+    localStorage.setItem(PROFILE_KEY, JSON.stringify(created));
+  } catch {
+    // Ignore storage issues
+  }
+  return created;
+}
+
+interface ActiveSession {
+  game: GameId;
+  mode: PlayMode;
+  players: RoomPlayer[];
+  mySeat: number;
+  room: RoomSummary | null;
+}
+
+export default function App() {
+  const [profile, setProfile] = useState<LocalPlayerProfile>(() => loadOrCreateProfile());
+  const [tab, setTab] = useState<ViewTab>('lobby');
+  const [connState, setConnState] = useState<ConnectionState>('connecting');
+  const connStateRef = useRef<ConnectionState>('connecting');
+  const [lobby, setLobby] = useState<LobbySnapshot>({
+    onlineCount: 0,
+    rooms: [],
+    leaderboard: [],
+    updatedAt: Date.now(),
+  });
+  const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
+  const [lastEvent, setLastEvent] = useState<RoomActionEvent | null>(null);
+  const [chat, setChat] = useState<RoomChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [rematchKey, setRematchKey] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [dismissedAnnouncement, setDismissedAnnouncement] = useState<string | null>(null);
+  const [insideTelegram] = useState<boolean>(() => isInsideTelegramMiniApp());
+  const profileRef = useRef<LocalPlayerProfile>(profile);
+  profileRef.current = profile;
+  const pendingRoomJoinRef = useRef<string | null>(null);
+
+  const persistProfile = useCallback((next: LocalPlayerProfile) => {
+    setProfile(next);
+    setSoundEnabled(next.soundEnabled);
+    try {
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage issues
+    }
   }, []);
 
-  const refreshData = useCallback(async () => {
-    setBannerError(null);
-    try {
-      const taskList = await loadTasks(isAdmin);
-      setTasks(taskList);
-
-      if (!user) return;
-      const [subList, ledgerList, wdList, loadedSettings] = await Promise.all([
-        loadSubmissions(user.uid, isAdmin),
-        loadLedger(user.uid, isAdmin),
-        loadWithdrawals(user.uid, isAdmin),
-        loadPlatformSettings(),
-      ]);
-      setSubmissions(subList);
-      setLedger(ledgerList);
-      setWithdrawals(wdList);
-      setSettings(loadedSettings);
-
-      if (isAdmin) {
-        const [logs, adminList] = await Promise.all([loadAuditLogs(), loadAdmins()]);
-        setAuditLogs(logs);
-        setAdmins(adminList);
-      }
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Failed to load workspace data.',
-      );
-    }
-  }, [user, isAdmin]);
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice((curr) => (curr === msg ? null : curr)), 3500);
+  }, []);
 
   useEffect(() => {
-    if (!authReady) return;
-    refreshData();
-  }, [authReady, refreshData]);
+    setSoundEnabled(profile.soundEnabled);
+  }, [profile.soundEnabled]);
 
-  const wallet = useMemo(() => {
-    if (!user) {
-      return {
-        pendingBalance: 0,
-        approvedBalance: 0,
-        totalEarned: 0,
-        withdrawnTotal: 0,
-        pendingWithdrawals: 0,
-        completedCount: 0,
-        pendingCount: 0,
-        expiredCount: 0,
+  // Initial REST auto-fetch, Telegram Mini App profile sync, deep links & WebSocket
+  useEffect(() => {
+    let active = true;
+    initTelegramMiniAppUI();
+
+    const params = new URLSearchParams(window.location.search);
+    const paramGame = params.get('game')?.toLowerCase() || '';
+    const paramRoom = params.get('room')?.trim().toUpperCase() || '';
+    const validGames = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+
+    if (paramRoom) {
+      pendingRoomJoinRef.current = paramRoom;
+    } else if (validGames.has(paramGame as GameId)) {
+      const targetGame = paramGame as GameId;
+      const isFour = targetGame === 'ludo' || targetGame === 'snakes';
+      const p = profileRef.current;
+      const meSeat: RoomPlayer = {
+        id: p.id,
+        name: p.name,
+        seat: 0,
+        connected: true,
+        ...(p.telegramId ? { telegramId: p.telegramId } : {}),
+        ...(p.username ? { username: p.username } : {}),
+        ...(p.photoUrl ? { photoUrl: p.photoUrl } : {}),
       };
+      setActiveSession({
+        game: targetGame,
+        mode: 'bot',
+        players: isFour
+          ? [
+              meSeat,
+              { id: 'BOT-1', name: 'Aarav Bot', seat: 1, isBot: true, connected: true },
+              { id: 'BOT-2', name: 'Meera Bot', seat: 2, isBot: true, connected: true },
+              { id: 'BOT-3', name: 'Kabir Bot', seat: 3, isBot: true, connected: true },
+            ]
+          : [meSeat, { id: 'BOT-1', name: 'Smart Bot', seat: 1, isBot: true, connected: true }],
+        mySeat: 0,
+        room: null,
+      });
     }
-    return computeWalletSummary(submissions, ledger, withdrawals, user.uid);
-  }, [submissions, ledger, withdrawals, user]);
 
-  const handleSignIn = async () => {
-    setBannerError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Sign-in cancelled or blocked.');
+    syncTelegramProfile().then((tgUser) => {
+      if (!active || !tgUser) return;
+      const curr = profileRef.current;
+      const next: LocalPlayerProfile = {
+        ...curr,
+        id: `TG-${tgUser.id}`,
+        name: tgUser.displayName,
+        telegramId: tgUser.id,
+        username: tgUser.username,
+        firstName: tgUser.firstName,
+        lastName: tgUser.lastName,
+        photoUrl: tgUser.photoUrl,
+        isTelegramVerified: true,
+      };
+      persistProfile(next);
+      gameSocket.updateIdentity(next.id, next.name, {
+        telegramId: next.telegramId,
+        username: next.username,
+        photoUrl: next.photoUrl,
+      });
+      // Refresh seat 0 card inside any already-open instant vs-bot session
+      setActiveSession((prev) => {
+        if (!prev || prev.mode !== 'bot') return prev;
+        return {
+          ...prev,
+          players: prev.players.map((pl) =>
+            pl.seat === 0 && !pl.isBot
+              ? {
+                  ...pl,
+                  id: next.id,
+                  name: next.name,
+                  telegramId: next.telegramId,
+                  username: next.username,
+                  photoUrl: next.photoUrl,
+                }
+              : pl,
+          ),
+        };
+      });
+    });
+
+    fetchLobbyRest().then((snap) => {
+      if (active && snap) setLobby(snap);
+    });
+
+    gameSocket.connect(
+      profile.id,
+      profile.name,
+      {
+        onConnectionChange: (s) => {
+          connStateRef.current = s;
+          setConnState(s);
+          if (s === 'connected' && pendingRoomJoinRef.current) {
+            const code = pendingRoomJoinRef.current;
+            pendingRoomJoinRef.current = null;
+            gameSocket.joinRoom(code, profileRef.current.name);
+          }
+        },
+        onWelcome: (_serverId, snap) => setLobby(snap),
+        onLobbyUpdate: (snap) => setLobby(snap),
+        onRoomJoined: ({ room, history, chat: roomChat }) => {
+          const me = room.players.find((p) => p.id === profileRef.current.id);
+          setActiveSession({
+            game: room.game,
+            mode: 'online',
+            players: room.players,
+            mySeat: me?.seat ?? 0,
+            room,
+          });
+          setChat(roomChat);
+          setLastEvent(history.length > 0 ? history[history.length - 1] : null);
+        },
+        onRoomState: ({ room, chat: roomChat }) => {
+          setChat(roomChat);
+          setActiveSession((prev) => {
+            if (!prev || prev.mode !== 'online' || prev.room?.id !== room.id) return prev;
+            const me = room.players.find((p) => p.id === profileRef.current.id);
+            return {
+              ...prev,
+              players: room.players,
+              mySeat: me?.seat ?? prev.mySeat,
+              room,
+            };
+          });
+        },
+        onRoomRematch: (room) => {
+          setLastEvent(null);
+          setRematchKey((k) => k + 1);
+          setActiveSession((prev) =>
+            prev && prev.room?.id === room.id
+              ? { ...prev, room, players: room.players }
+              : prev,
+          );
+        },
+        onGameEvent: (ev) => {
+          setLastEvent(ev);
+        },
+        onChatMessage: (msg) => {
+          setChat((prev) => [...prev.slice(-39), msg]);
+        },
+        onError: (msg) => showNotice(msg),
+      },
+      {
+        telegramId: profile.telegramId,
+        username: profile.username,
+        photoUrl: profile.photoUrl,
+      },
+    );
+
+    // Periodic fallback auto-fetch when offline/reconnecting
+    const poll = window.setInterval(() => {
+      if (connStateRef.current === 'connected') {
+        gameSocket.fetchLobby();
+      } else {
+        fetchLobbyRest().then((snap) => {
+          if (active && snap) setLobby(snap);
+        });
+      }
+    }, 15000);
+
+    return () => {
+      active = false;
+      window.clearInterval(poll);
+      gameSocket.disconnect();
+    };
+    // Connect once for player session; identity updates go via updateIdentity
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSaveName = (nextName: string) => {
+    const updated = { ...profile, name: nextName };
+    persistProfile(updated);
+    gameSocket.updateIdentity(updated.id, updated.name, {
+      telegramId: updated.telegramId,
+      username: updated.username,
+      photoUrl: updated.photoUrl,
+    });
+  };
+
+  const handleToggleSound = () => {
+    persistProfile({ ...profile, soundEnabled: !profile.soundEnabled });
+  };
+
+  const handleQuickMatch = (game: GameId) => {
+    if (connState !== 'connected') {
+      showNotice('Connecting to live server — starting instant bot match instead.');
+      handlePlayLocalOrBot(game, 'bot');
+      return;
+    }
+    gameSocket.quickMatch(game, profile.name);
+  };
+
+  const handleCreateRoom = (game: GameId, maxPlayers: number, isPrivate: boolean) => {
+    if (connState !== 'connected') {
+      showNotice('Live server still connecting. Try again in a moment.');
+      return;
+    }
+    gameSocket.createRoom(game, maxPlayers, isPrivate, profile.name);
+  };
+
+  const handleJoinRoom = (roomIdOrCode: string) => {
+    if (connState !== 'connected') {
+      showNotice('Live server still connecting. Try again in a moment.');
+      return;
+    }
+    gameSocket.joinRoom(roomIdOrCode, profile.name);
+  };
+
+  const handlePlayLocalOrBot = (game: GameId, mode: 'bot' | 'local') => {
+    const isFour = game === 'ludo' || game === 'snakes';
+    const meSeat: RoomPlayer = {
+      id: profile.id,
+      name: mode === 'bot' ? profile.name : 'Player 1',
+      seat: 0,
+      connected: true,
+      ...(mode === 'bot' && profile.telegramId ? { telegramId: profile.telegramId } : {}),
+      ...(mode === 'bot' && profile.username ? { username: profile.username } : {}),
+      ...(mode === 'bot' && profile.photoUrl ? { photoUrl: profile.photoUrl } : {}),
+    };
+    const players: RoomPlayer[] = isFour
+      ? mode === 'bot'
+        ? [
+            meSeat,
+            { id: 'BOT-1', name: 'Aarav Bot', seat: 1, isBot: true, connected: true },
+            { id: 'BOT-2', name: 'Meera Bot', seat: 2, isBot: true, connected: true },
+            { id: 'BOT-3', name: 'Kabir Bot', seat: 3, isBot: true, connected: true },
+          ]
+        : [
+            { id: 'L-0', name: 'Player 1', seat: 0, connected: true },
+            { id: 'L-1', name: 'Player 2', seat: 1, connected: true },
+            { id: 'L-2', name: 'Player 3', seat: 2, connected: true },
+            { id: 'L-3', name: 'Player 4', seat: 3, connected: true },
+          ]
+      : [
+          meSeat,
+          {
+            id: mode === 'bot' ? 'BOT-1' : 'L-1',
+            name: mode === 'bot' ? 'Smart Bot' : 'Player 2',
+            seat: 1,
+            isBot: mode === 'bot',
+            connected: true,
+          },
+        ];
+
+    setLastEvent(null);
+    setChat([]);
+    setRematchKey((k) => k + 1);
+    setActiveSession({
+      game,
+      mode,
+      players,
+      mySeat: 0,
+      room: null,
+    });
+  };
+
+  const handleLeaveSession = () => {
+    if (activeSession?.mode === 'online') {
+      gameSocket.leaveRoom();
+    }
+    setActiveSession(null);
+    setLastEvent(null);
+    setChat([]);
+  };
+
+  const handleFinish = useCallback(
+    (winnerSeat: number) => {
+      if (activeSession?.mode === 'online') {
+        gameSocket.finishGame(winnerSeat);
+      }
+      if (winnerSeat >= 0) {
+        const didWin =
+          activeSession?.mode === 'local'
+            ? false
+            : winnerSeat === activeSession?.mySeat;
+        if (activeSession?.mode !== 'local') {
+          persistProfile({
+            ...profile,
+            games: profile.games + 1,
+            wins: profile.wins + (didWin ? 1 : 0),
+            streak: didWin ? profile.streak + 1 : 0,
+          });
+        }
+      }
+    },
+    [activeSession, profile, persistProfile],
+  );
+
+  const handleRematch = () => {
+    if (activeSession?.mode === 'online') {
+      gameSocket.rematch();
+    } else {
+      setRematchKey((k) => k + 1);
     }
   };
 
-  const handleSignOut = async () => {
-    await signOut(auth);
-    setActiveTab('bot');
+  const handleSendAction = (action: string, payload: Record<string, unknown>) => {
+    gameSocket.sendAction(action, payload);
   };
 
-  const handleChangeLanguage = async (lang: LanguageCode) => {
-    if (!user || !profile) return;
-    setProfile({ ...profile, language: lang });
-    try {
-      await updateUserPreferences(user.uid, { language: lang });
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Failed to save language preference.');
+  const handleRefreshLobby = () => {
+    if (connState === 'connected') {
+      gameSocket.fetchLobby();
+    } else {
+      fetchLobbyRest().then((snap) => snap && setLobby(snap));
     }
   };
 
-  const navItems: Array<{ id: AppTab; label: string; icon: typeof MessageSquare }> = [
-    { id: 'bot', label: 'Bot Console', icon: MessageSquare },
-    { id: 'wallet', label: 'Wallet', icon: Wallet },
-    { id: 'admin', label: 'Admin Panel', icon: Shield },
-    { id: 'schema', label: 'API & Schema', icon: Code2 },
+  const handleSendChat = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    gameSocket.sendChat(chatInput.trim());
+    setChatInput('');
+  };
+
+  const connLabel =
+    connState === 'connected'
+      ? 'Live'
+      : connState === 'reconnecting'
+        ? 'Reconnecting'
+        : connState === 'connecting'
+          ? 'Connecting'
+          : 'Offline';
+
+  const renderActiveGame = () => {
+    if (!activeSession) return null;
+    if (activeSession.mode === 'online' && activeSession.room?.status === 'waiting') {
+      return (
+        <WaitingRoomPanel
+          room={activeSession.room}
+          myPlayerId={profile.id}
+          onStart={(fill) => gameSocket.startRoom(fill)}
+          onLeave={handleLeaveSession}
+          chat={chat}
+          onSendChat={(text) => gameSocket.sendChat(text)}
+        />
+      );
+    }
+
+    const commonProps = {
+      mode: activeSession.mode,
+      players: activeSession.players,
+      mySeat: activeSession.mySeat,
+      lastEvent,
+      onSendAction: handleSendAction,
+      onFinish: handleFinish,
+      onRematch: handleRematch,
+      rematchKey,
+    };
+
+    return (
+      <div className="space-y-6">
+        {activeSession.game === 'ludo' && <LudoGame {...commonProps} />}
+        {activeSession.game === 'carrom' && <CarromGame {...commonProps} />}
+        {activeSession.game === 'snakes' && <SnakesGame {...commonProps} />}
+        {activeSession.game === 'connect4' && <Connect4Game {...commonProps} />}
+        {activeSession.game === 'tictactoe' && <TicTacToeGame {...commonProps} />}
+
+        {activeSession.mode === 'online' && (
+          <div className="max-w-md">
+            <RoomChatBox
+              chat={chat}
+              chatInput={chatInput}
+              setChatInput={setChatInput}
+              onSend={handleSendChat}
+            />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const navItems: Array<{ id: ViewTab; label: string; icon: typeof Gamepad2 }> = [
+    { id: 'lobby', label: 'Lobby', icon: Gamepad2 },
+    { id: 'rooms', label: 'Rooms', icon: Radio },
+    { id: 'leaderboard', label: 'Ranks', icon: ListOrdered },
+    { id: 'profile', label: 'Profile', icon: UserCircle2 },
+    { id: 'admin', label: 'Admin', icon: ShieldCheck },
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+    <div className="min-h-screen bg-[#F6F5F1] text-stone-900 flex flex-col">
+      {/* 3-Zone Top Bar Contract */}
+      <header className="sticky top-0 z-30 bg-[#F6F5F1]/95 backdrop-blur border-b border-stone-200">
+        <div className="max-w-[1200px] mx-auto h-16 px-4 sm:px-6 flex items-center justify-between gap-8">
           <button
-            onClick={() => setActiveTab('bot')}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            type="button"
+            onClick={() => {
+              if (activeSession) handleLeaveSession();
+              setTab('lobby');
+            }}
+            className="text-xl font-bold tracking-tight text-stone-900 whitespace-nowrap shrink-0"
           >
-            TaskDesk
+            PlayArena
           </button>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             {navItems.map((item) => (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
-                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                  activeTab === item.id
-                    ? 'text-slate-900 border-slate-900'
-                    : 'border-transparent hover:text-slate-900'
+                type="button"
+                onClick={() => {
+                  if (activeSession) handleLeaveSession();
+                  setTab(item.id);
+                }}
+                className={`whitespace-nowrap shrink-0 transition-colors pb-0.5 ${
+                  !activeSession && tab === item.id
+                    ? 'text-blue-800 border-b-2 border-blue-700'
+                    : 'text-stone-600 hover:text-stone-900'
                 }`}
               >
                 {item.label}
@@ -205,121 +556,153 @@ function TaskDeskApp() {
             ))}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {user ? (
-              <button
-                onClick={handleSignOut}
-                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                title={user.email || 'Sign out'}
-              >
-                <span className="max-w-[120px] truncate">{profile?.displayName || user.email}</span>
-                <LogOut className="w-3.5 h-3.5 text-slate-500" />
-              </button>
-            ) : (
-              <button
-                onClick={handleSignIn}
-                className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                Sign In
-              </button>
-            )}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (activeSession) handleLeaveSession();
+                setTab('profile');
+              }}
+              aria-label="Open Profile"
+              className="hidden sm:inline-flex items-center gap-2 rounded-full pr-2.5 py-0.5 pl-0.5 bg-white border border-stone-200 hover:border-blue-400 transition-colors"
+            >
+              <PlayerAvatar name={profile.name} photoUrl={profile.photoUrl} size="xs" />
+              <span className="text-xs font-semibold text-stone-800 max-w-[96px] truncate">
+                {profile.username ? `@${profile.username}` : profile.name}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleQuickMatch('ludo')}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              Quick Match
+            </button>
           </div>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 pb-20 md:pb-10">
-        {bannerError && (
-          <div className="mb-4 px-4 py-3 text-xs bg-red-50 border border-red-200 text-red-800 rounded-lg break-words flex items-center justify-between gap-4">
-            <span>{bannerError}</span>
+      <main className="flex-1 w-full max-w-[1200px] mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-12 space-y-6">
+        {lobby.announcement && lobby.announcement !== dismissedAnnouncement && (
+          <div className="bg-blue-700 text-white rounded-xl px-4 py-3 text-sm flex items-center justify-between gap-3 shadow-sm">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Megaphone className="w-4 h-4 shrink-0 text-amber-300" />
+              <span className="font-medium break-words">{lobby.announcement}</span>
+            </div>
             <button
-              onClick={() => setBannerError(null)}
-              className="text-red-700 font-semibold shrink-0"
+              type="button"
+              onClick={() => setDismissedAnnouncement(lobby.announcement || null)}
+              className="text-xs font-semibold underline shrink-0 text-blue-100 hover:text-white"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        {activeTab === 'bot' && (
-          <BotConsole
-            user={user}
-            profile={profile}
-            tasks={tasks}
-            submissions={submissions}
-            wallet={wallet}
-            settings={settings}
-            activeSubId={activeSubId}
-            onSelectSubmission={setActiveSubId}
-            challenges={challenges}
-            onSaveChallenge={(subId, challenge) =>
-              setChallenges((prev) => ({ ...prev, [subId]: challenge }))
-            }
-            onSignIn={handleSignIn}
-            onChangeLanguage={handleChangeLanguage}
-            onNavigateWallet={() => setActiveTab('wallet')}
-            onRefreshData={refreshData}
-          />
+        {notice && (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-900 flex items-center justify-between gap-4">
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="text-xs font-semibold underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
         )}
 
-        {activeTab === 'wallet' && (
-          <WalletView
-            user={user}
-            profile={profile}
-            wallet={wallet}
-            ledger={ledger}
-            withdrawals={withdrawals}
-            settings={settings}
-            onSignIn={handleSignIn}
-            onRefreshData={refreshData}
-          />
+        {activeSession ? (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={handleLeaveSession}
+                className="min-h-[38px] inline-flex items-center gap-1.5 text-sm font-medium text-stone-700 hover:text-stone-900"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to Lobby
+              </button>
+              <div className="text-xs text-stone-500 font-medium tabular-nums">
+                {getGameMeta(activeSession.game).title}
+                <span aria-hidden="true"> · </span>
+                {activeSession.mode === 'online'
+                  ? `Room ${activeSession.room?.code || ''} · ${connLabel}`
+                  : activeSession.mode === 'bot'
+                    ? 'vs Smart Bot'
+                    : 'Local Pass & Play'}
+              </div>
+            </div>
+            {renderActiveGame()}
+          </div>
+        ) : (
+          <>
+            {tab === 'lobby' && (
+              <GameLobby
+                profile={profile}
+                onlineCount={lobby.onlineCount}
+                openRooms={lobby.rooms}
+                disabledGames={lobby.disabledGames || []}
+                insideTelegram={insideTelegram}
+                onQuickMatch={handleQuickMatch}
+                onPlayBot={(g) => handlePlayLocalOrBot(g, 'bot')}
+                onPlayLocal={(g) => handlePlayLocalOrBot(g, 'local')}
+                onOpenRooms={() => setTab('rooms')}
+              />
+            )}
+            {tab === 'rooms' && (
+              <RoomsView
+                rooms={lobby.rooms}
+                onlineCount={lobby.onlineCount}
+                connectionLabel={connLabel}
+                onRefresh={handleRefreshLobby}
+                onCreateRoom={handleCreateRoom}
+                onJoinRoom={handleJoinRoom}
+                onQuickMatch={handleQuickMatch}
+              />
+            )}
+            {tab === 'leaderboard' && (
+              <LeaderboardView
+                entries={lobby.leaderboard}
+                onRefresh={handleRefreshLobby}
+              />
+            )}
+            {tab === 'profile' && (
+              <ProfileView
+                profile={profile}
+                onSaveName={handleSaveName}
+                onToggleSound={handleToggleSound}
+              />
+            )}
+            {tab === 'admin' && <AdminPanel onLobbyRefresh={handleRefreshLobby} />}
+          </>
         )}
-
-        {activeTab === 'admin' && (
-          <AdminPanel
-            user={user}
-            isAdmin={isAdmin}
-            admins={admins}
-            tasks={tasks}
-            submissions={submissions}
-            withdrawals={withdrawals}
-            auditLogs={auditLogs}
-            settings={settings}
-            onSignIn={handleSignIn}
-            onRefreshData={refreshData}
-          />
-        )}
-
-        {activeTab === 'schema' && <SchemaApiView />}
       </main>
 
-      {/* Mobile Bottom Tab Bar */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur border-t border-slate-200 grid grid-cols-4 h-14">
+      {/* Mobile Bottom Navigation */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-stone-200 grid grid-cols-5 h-14">
         {navItems.map((item) => {
           const Icon = item.icon;
-          const active = activeTab === item.id;
+          const active = !activeSession && tab === item.id;
           return (
             <button
               key={item.id}
-              onClick={() => setActiveTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-                active ? 'text-blue-700' : 'text-slate-500'
+              type="button"
+              onClick={() => {
+                if (activeSession) handleLeaveSession();
+                setTab(item.id);
+              }}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+                active ? 'text-blue-700' : 'text-stone-500'
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span className="truncate">{item.label.replace(' Console', '').replace(' Panel', '')}</span>
+              <span>{item.label}</span>
             </button>
           );
         })}
       </nav>
     </div>
-  );
-}
-
-export default function App() {
-  return (
-    <ErrorBoundary>
-      <TaskDeskApp />
-    </ErrorBoundary>
   );
 }

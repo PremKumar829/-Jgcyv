@@ -13,13 +13,29 @@ function getTelegramEnv() {
   const groupId = process.env.TELEGRAM_BACKUP_GROUP_ID?.trim() || '';
   const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || '';
   const adminIdsRaw = process.env.TELEGRAM_ADMIN_IDS?.trim() || '';
+  const ownerIdsRaw = process.env.TELEGRAM_OWNER_ID?.trim() || '';
   const adminIds = new Set(
     adminIdsRaw
       .split(',')
       .map((s) => s.trim())
       .filter((s) => /^\d+$/.test(s)),
   );
-  return { botToken, groupId, webhookSecret, adminIds };
+  const ownerIds = new Set(
+    ownerIdsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s)),
+  );
+  for (const oid of ownerIds) adminIds.add(oid);
+  return { botToken, groupId, webhookSecret, adminIds, ownerIds };
+}
+
+export function escapeTelegramHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 export function getTelegramStatus(): TelegramBackupStatus {
@@ -48,12 +64,37 @@ export function isAuthorizedTelegramAdmin(userId: number | string, chatId: numbe
   return adminIds.has(String(userId));
 }
 
+export function isOwnerTelegramUser(userId: number | string): boolean {
+  return getTelegramEnv().ownerIds.has(String(userId).trim());
+}
+
+export function isAdminOrOwnerTelegramUser(userId: number | string): boolean {
+  const { adminIds, ownerIds } = getTelegramEnv();
+  const id = String(userId).trim();
+  return ownerIds.has(id) || adminIds.has(id);
+}
+
+export function getTelegramAdminIdsCount(): number {
+  return getTelegramEnv().adminIds.size;
+}
+
+export function getTelegramBackupGroupId(): string {
+  return getTelegramEnv().groupId;
+}
+
 // Strict allowlisted outbound calls only to https://api.telegram.org
 export async function sendBackupDocumentToGroup(
   filename: string,
   jsonContent: string,
   caption: string,
-): Promise<{ ok: boolean; messageId?: number; error?: string }> {
+  options?: { pin?: boolean },
+): Promise<{
+  ok: boolean;
+  messageId?: number;
+  fileId?: string;
+  fileSize?: number;
+  error?: string;
+}> {
   const { botToken, groupId } = getTelegramEnv();
   if (!botToken || !groupId) {
     return {
@@ -64,14 +105,114 @@ export async function sendBackupDocumentToGroup(
 
   try {
     const safeName = filename.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 80);
+    const buf = Buffer.from(jsonContent, 'utf8');
     const form = new FormData();
     form.append('chat_id', groupId);
     form.append('caption', caption.slice(0, 900));
-    form.append('document', new Blob([jsonContent], { type: 'application/json' }), safeName);
+    form.append('document', new Blob([buf], { type: 'application/json' }), safeName);
 
     const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendDocument`, {
       method: 'POST',
       body: form,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: {
+        message_id?: number;
+        document?: { file_id?: string; file_size?: number };
+      };
+      description?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.description || `Telegram API error (${res.status})` };
+    }
+
+    const messageId = data.result?.message_id;
+    if (options?.pin && messageId) {
+      fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/pinChatMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: groupId,
+          message_id: messageId,
+          disable_notification: true,
+        }),
+      }).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      messageId,
+      fileId: data.result?.document?.file_id,
+      fileSize: data.result?.document?.file_size ?? buf.byteLength,
+    };
+  } catch {
+    return { ok: false, error: 'Failed to reach Telegram Bot API.' };
+  }
+}
+
+/**
+ * Downloads a JSON backup document strictly from https://api.telegram.org
+ * using its Bot API file_id (max 5 MB safety limit).
+ */
+export async function downloadTelegramFileText(
+  fileId: string,
+): Promise<{ ok: true; text: string; filePath: string } | { ok: false; error: string }> {
+  const { botToken } = getTelegramEnv();
+  if (!botToken) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+  const safeId = fileId.trim();
+  if (!safeId || safeId.length > 256 || !/^[a-zA-Z0-9_-]+$/.test(safeId)) {
+    return { ok: false, error: 'Invalid Telegram file_id.' };
+  }
+
+  try {
+    const fileRes = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getFile?file_id=${encodeURIComponent(safeId)}`,
+    );
+    const fileData = (await fileRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { file_path?: string; file_size?: number };
+      description?: string;
+    };
+    const filePath = fileData.result?.file_path;
+    if (!fileRes.ok || !fileData.ok || !filePath || filePath.includes('..')) {
+      return { ok: false, error: fileData.description || 'Could not locate backup file on Telegram.' };
+    }
+    if ((fileData.result?.file_size || 0) > 5 * 1024 * 1024) {
+      return { ok: false, error: 'Backup file exceeds 5 MB limit.' };
+    }
+
+    const dlRes = await fetch(
+      `https://api.telegram.org/file/bot${encodeURIComponent(botToken)}/${filePath.split('/').map(encodeURIComponent).join('/')}`,
+    );
+    if (!dlRes.ok) {
+      return { ok: false, error: `Failed to download file (${dlRes.status}).` };
+    }
+    const text = await dlRes.text();
+    if (text.length > 5 * 1024 * 1024) {
+      return { ok: false, error: 'Downloaded backup exceeds 5 MB limit.' };
+    }
+    return { ok: true, text, filePath };
+  } catch {
+    return { ok: false, error: 'Network error downloading backup from Telegram.' };
+  }
+}
+
+export async function testBackupGroupConnection(): Promise<{ ok: boolean; error?: string; messageId?: number }> {
+  const { botToken, groupId } = getTelegramEnv();
+  if (!botToken || !groupId) {
+    return { ok: false, error: 'Set TELEGRAM_BOT_TOKEN and TELEGRAM_BACKUP_GROUP_ID in Render Environment first.' };
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: groupId,
+        text: `✅ PlayArena Database Group Connected!\nTime: ${new Date().toISOString()}\nBackups & crash recovery are active.`,
+      }),
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -91,12 +232,32 @@ export interface TelegramInlineButton {
   text: string;
   url?: string;
   callback_data?: string;
+  web_app?: { url: string };
+}
+
+export interface VerifiedTelegramUser {
+  id: string;
+  username?: string;
+  firstName: string;
+  lastName?: string;
+  displayName: string;
+  photoUrl?: string;
+  authDate: number;
 }
 
 export interface TelegramSendOptions {
   inlineKeyboard?: TelegramInlineButton[][];
   replyKeyboard?: string[][];
   removeKeyboard?: boolean;
+  parseMode?: 'HTML';
+}
+
+export function getTelegramBotId(): string | null {
+  const { botToken } = getTelegramEnv();
+  const idx = botToken.indexOf(':');
+  if (idx <= 0) return null;
+  const candidate = botToken.slice(0, idx).trim();
+  return /^\d+$/.test(candidate) ? candidate : null;
 }
 
 export function getPublicAppUrl(): string | null {
@@ -116,14 +277,24 @@ export function getPublicAppUrl(): string | null {
   return null;
 }
 
-function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Record<string, string>>> {
+function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Record<string, unknown>>> {
   return rows
     .map((row) =>
       row
-        .map((btn): Record<string, string> | null => {
+        .map((btn): Record<string, unknown> | null => {
           const text = btn.text.slice(0, 64);
           if (btn.callback_data) {
             return { text, callback_data: btn.callback_data.slice(0, 64) };
+          }
+          if (btn.web_app?.url) {
+            try {
+              const parsed = new URL(btn.web_app.url);
+              if (parsed.protocol === 'https:') {
+                return { text, web_app: { url: btn.web_app.url } };
+              }
+            } catch {
+              return null;
+            }
           }
           if (btn.url) {
             try {
@@ -137,7 +308,7 @@ function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Rec
           }
           return null;
         })
-        .filter((item): item is Record<string, string> => item !== null),
+        .filter((item): item is Record<string, unknown> => item !== null),
     )
     .filter((row) => row.length > 0);
 }
@@ -161,20 +332,24 @@ function buildReplyMarkup(options?: TelegramSendOptions): Record<string, unknown
   return undefined;
 }
 
-export async function sendChatMessage(
+export async function sendChatMessageWithId(
   chatId: number | string,
   text: string,
   options?: TelegramSendOptions,
-): Promise<boolean> {
+): Promise<{ ok: boolean; messageId?: number }> {
   const { botToken } = getTelegramEnv();
   const safeChatId = String(chatId).trim();
-  if (!botToken || !/^-?\d+$/.test(safeChatId)) return false;
+  if (!botToken || !/^-?\d+$/.test(safeChatId)) return { ok: false };
 
   const payload: Record<string, unknown> = {
     chat_id: safeChatId,
-    text: text.slice(0, 3500),
+    text: text.slice(0, 3800),
     disable_web_page_preview: true,
   };
+
+  if (options?.parseMode) {
+    payload.parse_mode = options.parseMode;
+  }
 
   const replyMarkup = buildReplyMarkup(options);
   if (replyMarkup) {
@@ -187,10 +362,26 @@ export async function sendChatMessage(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    return res.ok;
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { message_id?: number };
+    };
+    return {
+      ok: Boolean(res.ok && data.ok),
+      messageId: data.result?.message_id,
+    };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+export async function sendChatMessage(
+  chatId: number | string,
+  text: string,
+  options?: TelegramSendOptions,
+): Promise<boolean> {
+  const res = await sendChatMessageWithId(chatId, text, options);
+  return res.ok;
 }
 
 export async function editChatMessage(
@@ -198,6 +389,7 @@ export async function editChatMessage(
   messageId: number,
   text: string,
   inlineKeyboard?: TelegramInlineButton[][],
+  parseMode?: 'HTML',
 ): Promise<boolean> {
   const { botToken } = getTelegramEnv();
   const safeChatId = String(chatId).trim();
@@ -206,9 +398,13 @@ export async function editChatMessage(
   const payload: Record<string, unknown> = {
     chat_id: safeChatId,
     message_id: messageId,
-    text: text.slice(0, 3500),
+    text: text.slice(0, 3800),
     disable_web_page_preview: true,
   };
+
+  if (parseMode) {
+    payload.parse_mode = parseMode;
+  }
 
   if (inlineKeyboard && inlineKeyboard.length > 0) {
     const safeRows = sanitizeInlineKeyboard(inlineKeyboard);
@@ -250,4 +446,136 @@ export async function sendGroupMessage(text: string, options?: TelegramSendOptio
   const { groupId } = getTelegramEnv();
   if (!groupId) return;
   await sendChatMessage(groupId, text, options);
+}
+
+/**
+ * Cryptographically verifies Telegram Mini App `window.Telegram.WebApp.initData`
+ * per official spec: secret_key = HMAC_SHA256("WebAppData", bot_token).
+ */
+export function verifyTelegramWebAppInitData(
+  initDataRaw: string,
+): { ok: true; user: VerifiedTelegramUser } | { ok: false; error: string } {
+  const { botToken } = getTelegramEnv();
+  if (!botToken) {
+    return { ok: false, error: 'Telegram bot token is not configured on this server.' };
+  }
+  if (!initDataRaw || initDataRaw.length > 8192) {
+    return { ok: false, error: 'Missing or invalid Telegram initData.' };
+  }
+
+  const params = new URLSearchParams(initDataRaw);
+  const hash = params.get('hash') || '';
+  if (!/^[0-9a-f]{64}$/i.test(hash)) {
+    return { ok: false, error: 'Missing or malformed signature hash.' };
+  }
+
+  const pairs: string[] = [];
+  for (const [k, v] of params.entries()) {
+    if (k === 'hash') continue;
+    pairs.push(`${k}=${v}`);
+  }
+  pairs.sort((a, b) => a.localeCompare(b));
+  const dataCheckString = pairs.join('\n');
+
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const computedHex = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+  const sigBuf = Buffer.from(hash.toLowerCase(), 'hex');
+  const compBuf = Buffer.from(computedHex.toLowerCase(), 'hex');
+  if (sigBuf.length !== compBuf.length || !crypto.timingSafeEqual(sigBuf, compBuf)) {
+    return { ok: false, error: 'Telegram signature verification failed.' };
+  }
+
+  const authDate = Number(params.get('auth_date') || 0);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(authDate) || authDate <= 0 || nowSec - authDate > 24 * 60 * 60) {
+    return { ok: false, error: 'Telegram session expired. Please reopen the game from the bot.' };
+  }
+
+  let parsedUser: Record<string, unknown>;
+  try {
+    parsedUser = JSON.parse(params.get('user') || '{}') as Record<string, unknown>;
+  } catch {
+    return { ok: false, error: 'Invalid Telegram user payload.' };
+  }
+
+  const uid = String(parsedUser.id ?? '').trim();
+  if (!/^\d+$/.test(uid)) {
+    return { ok: false, error: 'Invalid Telegram user ID.' };
+  }
+
+  const firstName = typeof parsedUser.first_name === 'string' ? parsedUser.first_name.trim().slice(0, 32) : 'Player';
+  const lastName = typeof parsedUser.last_name === 'string' ? parsedUser.last_name.trim().slice(0, 32) : undefined;
+  const username = typeof parsedUser.username === 'string' ? parsedUser.username.replace(/^@/, '').trim().slice(0, 32) : undefined;
+  const rawPhoto = typeof parsedUser.photo_url === 'string' ? parsedUser.photo_url.trim() : '';
+  let photoUrl: string | undefined;
+  if (rawPhoto) {
+    try {
+      const p = new URL(rawPhoto);
+      if (p.protocol === 'https:') photoUrl = rawPhoto;
+    } catch {
+      photoUrl = undefined;
+    }
+  }
+
+  const displayName = [firstName, lastName].filter(Boolean).join(' ').trim().slice(0, 22) || username || `Player-${uid.slice(-4)}`;
+
+  return {
+    ok: true,
+    user: {
+      id: uid,
+      username,
+      firstName,
+      lastName,
+      displayName,
+      photoUrl,
+      authDate,
+    },
+  };
+}
+
+/**
+ * Fallback: fetches user's latest Telegram profile photo bytes via Bot API
+ * strictly from https://api.telegram.org (never exposes bot token to client).
+ */
+export async function fetchTelegramUserAvatarBytes(
+  userId: string,
+): Promise<{ contentType: string; buffer: Buffer } | null> {
+  const { botToken } = getTelegramEnv();
+  if (!botToken || !/^\d+$/.test(userId)) return null;
+
+  try {
+    const photosRes = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getUserProfilePhotos?user_id=${encodeURIComponent(userId)}&limit=1`,
+    );
+    const photosData = (await photosRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { photos?: Array<Array<{ file_id?: string }>> };
+    };
+    const firstPhoto = photosData.result?.photos?.[0];
+    const best = firstPhoto?.[firstPhoto.length - 1];
+    if (!photosRes.ok || !photosData.ok || !best?.file_id) return null;
+
+    const fileRes = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getFile?file_id=${encodeURIComponent(best.file_id)}`,
+    );
+    const fileData = (await fileRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { file_path?: string };
+    };
+    const filePath = fileData.result?.file_path;
+    if (!fileRes.ok || !fileData.ok || !filePath || filePath.includes('..')) return null;
+
+    const imgRes = await fetch(
+      `https://api.telegram.org/file/bot${encodeURIComponent(botToken)}/${filePath.split('/').map(encodeURIComponent).join('/')}`,
+    );
+    if (!imgRes.ok) return null;
+    const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
+    if (!contentType.startsWith('image/')) return null;
+    const arrayBuf = await imgRes.arrayBuffer();
+    if (arrayBuf.byteLength > 2 * 1024 * 1024) return null;
+    return { contentType, buffer: Buffer.from(arrayBuf) };
+  } catch {
+    return null;
+  }
 }

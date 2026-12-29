@@ -22,11 +22,49 @@ import {
   type ProcessWebhookPayload,
 } from './server/payments.ts';
 import {
+  fetchTelegramUserAvatarBytes,
   getTelegramStatus,
   sendBackupDocumentToGroup,
+  testBackupGroupConnection,
+  verifyTelegramWebAppInitData,
   verifyTelegramWebhookSecret,
 } from './server/telegram.ts';
 import { handleTelegramWebhookUpdate } from './server/botHandler.ts';
+import {
+  adminCleanFinishedRooms,
+  adminForceCloseRoom,
+  adminForceStartRoom,
+  adminResetLeaderboard,
+  adminSendRoomNotice,
+  adminSetPlayerBan,
+  adminUpdateConfig,
+  adminUpdatePlayerPoints,
+  attachGameWebSocketServer,
+  getAdminAuditLog,
+  getAdminConfigSnapshot,
+  getAdminOverviewSnapshot,
+  getAdminPlayersList,
+  getAdminRoomsList,
+  getLeaderboardSnapshot,
+  getLobbySnapshot,
+} from './server/gameRooms.ts';
+import {
+  claimInitialAdminKey,
+  createAdminSessionToken,
+  getAdminAuthConfigSummary,
+  isTelegramAdminUser,
+  verifyAdminPanelKey,
+  verifyAdminSessionToken,
+} from './server/adminAuth.ts';
+import {
+  buildUnifiedBackupSnapshot,
+  configureAutoBackup,
+  getBackupDashboardState,
+  getLatestBackupMeta,
+  restoreFromJsonObject,
+  restoreFromTelegramFileId,
+  runTelegramBackupNow,
+} from './server/backupStore.ts';
 
 dotenv.config();
 
@@ -63,6 +101,7 @@ const adminAuth = getAuth(adminApp);
 
 interface AuthenticatedRequest extends Request {
   user?: DecodedIdToken;
+  adminActor?: string;
   rawBody?: string;
 }
 
@@ -138,7 +177,43 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
     res.status(403).json({ error: 'Administrator access required.' });
     return;
   }
+  req.adminActor = email;
   next();
+}
+
+async function requireAnyAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const headerAuth = req.headers.authorization || '';
+  const bearer = headerAuth.startsWith('Bearer ') ? headerAuth.slice(7).trim() : '';
+  const adminHeader = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
+  const candidate = adminHeader || bearer;
+
+  if (candidate) {
+    const verifiedSession = verifyAdminSessionToken(candidate);
+    if (verifiedSession) {
+      req.adminActor = verifiedSession.actor;
+      next();
+      return;
+    }
+  }
+
+  if (bearer) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(bearer);
+      const email = decoded.email?.toLowerCase() || '';
+      if (decoded.email_verified === true && ADMIN_EMAIL_ALLOWLIST.has(email)) {
+        req.user = decoded;
+        req.adminActor = email;
+        next();
+        return;
+      }
+      res.status(403).json({ error: 'Administrator access required.' });
+      return;
+    } catch {
+      // Fall through to 401
+    }
+  }
+
+  res.status(401).json({ error: 'Admin authentication required.' });
 }
 
 // --- Schemas ---
@@ -413,7 +488,7 @@ app.post('/api/telegram/webhook', webhookLimiter, async (req, res) => {
     if (req.body && typeof req.body === 'object') {
       await handleTelegramWebhookUpdate(req.body as Record<string, unknown>, {
         adminEmailCount: ADMIN_EMAIL_ALLOWLIST.size,
-        getLatestBackup: () => latestServerBackupMeta,
+        getLatestBackup: () => getLatestBackupMeta() || latestServerBackupMeta,
       });
     }
   } catch (err) {
@@ -421,6 +496,328 @@ app.post('/api/telegram/webhook', webhookLimiter, async (req, res) => {
   }
 
   res.json({ ok: true });
+});
+
+// --- Telegram Mini App Verified Profile Auth & Avatar Proxy ---
+const telegramAuthSchema = z.object({
+  initData: z.string().min(10).max(8192),
+});
+
+app.post('/api/telegram/auth', verifyLimiter, (req, res) => {
+  const parsed = telegramAuthSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Missing Telegram initData payload.' });
+    return;
+  }
+  const verified = verifyTelegramWebAppInitData(parsed.data.initData);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  const user = verified.user;
+  res.json({
+    ok: true,
+    user: {
+      ...user,
+      // Fall back to Bot API avatar proxy if initData omits photo_url
+      photoUrl: user.photoUrl || `/api/telegram/avatar/${user.id}`,
+    },
+  });
+});
+
+app.get('/api/telegram/avatar/:userId', apiLimiter, async (req, res) => {
+  const userId = String(req.params.userId || '').trim();
+  if (!/^\d+$/.test(userId)) {
+    res.status(400).json({ error: 'Invalid Telegram user ID.' });
+    return;
+  }
+  const avatar = await fetchTelegramUserAvatarBytes(userId);
+  if (!avatar) {
+    res.status(404).json({ error: 'Profile picture not available.' });
+    return;
+  }
+  res.setHeader('Content-Type', avatar.contentType);
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(avatar.buffer);
+});
+
+// --- Multiplayer Games Auto-Fetch API ---
+app.get('/api/games/rooms', apiLimiter, (_req, res) => {
+  res.json(getLobbySnapshot());
+});
+
+app.get('/api/games/leaderboard', apiLimiter, (_req, res) => {
+  res.json({ leaderboard: getLeaderboardSnapshot() });
+});
+
+// --- PlayArena Multi-Mode Admin Panel & Telegram Database Group API ---
+const adminKeyLoginSchema = z.object({
+  key: z.string().min(1).max(256),
+});
+
+const adminRoomNoticeSchema = z.object({
+  text: z.string().min(1).max(140),
+});
+
+const adminBanSchema = z.object({
+  targetId: z.string().min(1).max(48),
+  banned: z.boolean(),
+  reason: z.string().max(120).optional().default(''),
+});
+
+const adminPointsSchema = z.object({
+  playerId: z.string().min(1).max(48),
+  points: z.number().finite().min(0).max(100000),
+});
+
+const adminConfigSchema = z.object({
+  disabledGames: z.array(z.enum(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe'])).optional(),
+  toggleGame: z
+    .object({
+      game: z.enum(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']),
+      disabled: z.boolean(),
+    })
+    .optional(),
+  announcement: z.string().max(180).nullable().optional(),
+  chatEnabled: z.boolean().optional(),
+});
+
+const adminAutoBackupSchema = z.object({
+  enabled: z.boolean(),
+  intervalMinutes: z.number().int().refine((v) => v === 15 || v === 30 || v === 60),
+});
+
+const adminRestoreTgSchema = z.object({
+  fileId: z.string().max(256).optional(),
+});
+
+app.get('/api/admin/auth/config', apiLimiter, (_req, res) => {
+  res.json(getAdminAuthConfigSummary());
+});
+
+app.post('/api/admin/auth/setup', verifyLimiter, (req, res) => {
+  const parsed = adminKeyLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Enter a passcode between 6 and 128 characters.' });
+    return;
+  }
+  const claimed = claimInitialAdminKey(parsed.data.key);
+  if (!claimed.ok) {
+    res.status(409).json({ ok: false, error: claimed.error });
+    return;
+  }
+  const session = createAdminSessionToken('Admin (Setup)', 'setup');
+  res.json({ ok: true, token: session.token, expiresAt: session.expiresAt, actor: 'Admin (Setup)', method: 'setup' });
+});
+
+app.post('/api/admin/auth/key', verifyLimiter, (req, res) => {
+  const cfg = getAdminAuthConfigSummary();
+  if (!cfg.hasAdminKey) {
+    res.status(503).json({
+      ok: false,
+      error: 'ADMIN_PANEL_KEY is not configured yet. Set it in Render Environment or use first-run setup below.',
+    });
+    return;
+  }
+  const parsed = adminKeyLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Admin key is required.' });
+    return;
+  }
+  const check = verifyAdminPanelKey(parsed.data.key);
+  if (!check.ok) {
+    res.status(401).json({ ok: false, error: 'Invalid admin key.' });
+    return;
+  }
+  const actor = check.method === 'setup' ? 'Admin (Setup)' : 'Admin (Key)';
+  const session = createAdminSessionToken(actor, check.method);
+  res.json({ ok: true, token: session.token, expiresAt: session.expiresAt, actor, method: check.method });
+});
+
+app.post('/api/admin/auth/telegram', verifyLimiter, (req, res) => {
+  const parsed = telegramAuthSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Missing Telegram initData.' });
+    return;
+  }
+  const verified = verifyTelegramWebAppInitData(parsed.data.initData);
+  if (!verified.ok) {
+    res.status(401).json({ ok: false, error: verified.error });
+    return;
+  }
+  if (!isTelegramAdminUser(verified.user.id)) {
+    res.status(403).json({
+      ok: false,
+      error: `Telegram ID ${verified.user.id} is not in TELEGRAM_ADMIN_IDS.`,
+    });
+    return;
+  }
+  const actor = verified.user.username ? `@${verified.user.username}` : `TG-${verified.user.id}`;
+  const session = createAdminSessionToken(actor, 'telegram');
+  res.json({ ok: true, token: session.token, expiresAt: session.expiresAt, actor, method: 'telegram' });
+});
+
+app.get('/api/admin/dashboard', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    actor: req.adminActor || 'Admin',
+    overview: getAdminOverviewSnapshot(),
+    rooms: getAdminRoomsList(),
+    players: getAdminPlayersList(),
+    config: getAdminConfigSnapshot(),
+    auditLog: getAdminAuditLog(),
+    serverHealth: {
+      uptimeSec: Math.round(process.uptime()),
+      memoryMb: Math.round(mem.rss / (1024 * 1024)),
+      nodeVersion: process.version,
+    },
+    telegramStatus: getTelegramStatus(),
+    backup: getBackupDashboardState(),
+    authConfig: getAdminAuthConfigSummary(),
+  });
+});
+
+app.post('/api/admin/rooms/:roomId/close', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const ok = adminForceCloseRoom(String(req.params.roomId || ''), req.adminActor || 'Admin');
+  if (!ok) {
+    res.status(404).json({ ok: false, error: 'Room not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/rooms/:roomId/start', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const result = adminForceStartRoom(String(req.params.roomId || ''), req.adminActor || 'Admin');
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/admin/rooms/:roomId/notice', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const parsed = adminRoomNoticeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Enter a notice message (1–140 chars).' });
+    return;
+  }
+  const ok = adminSendRoomNotice(String(req.params.roomId || ''), parsed.data.text, req.adminActor || 'Admin');
+  if (!ok) {
+    res.status(404).json({ ok: false, error: 'Room not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/rooms/clean', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const removed = adminCleanFinishedRooms(req.adminActor || 'Admin');
+  res.json({ ok: true, removed });
+});
+
+app.post('/api/admin/players/ban', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const parsed = adminBanSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid ban request.' });
+    return;
+  }
+  const result = adminSetPlayerBan(
+    parsed.data.targetId,
+    parsed.data.banned,
+    parsed.data.reason,
+    req.adminActor || 'Admin',
+  );
+  res.json(result);
+});
+
+app.post('/api/admin/players/points', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const parsed = adminPointsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid points value (0–100000).' });
+    return;
+  }
+  const result = adminUpdatePlayerPoints(parsed.data.playerId, parsed.data.points, req.adminActor || 'Admin');
+  if (!result.ok) {
+    res.status(404).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/admin/leaderboard/reset', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const cleared = adminResetLeaderboard(req.adminActor || 'Admin');
+  res.json({ ok: true, cleared });
+});
+
+app.post('/api/admin/config', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const parsed = adminConfigSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid config update.' });
+    return;
+  }
+  const config = adminUpdateConfig(parsed.data, req.adminActor || 'Admin');
+  res.json({ ok: true, config });
+});
+
+app.post('/api/admin/backup/now', apiLimiter, requireAnyAdmin, async (req: AuthenticatedRequest, res) => {
+  const result = await runTelegramBackupNow(req.adminActor || 'Admin', { pin: true, source: 'manual' });
+  if (!result.ok) {
+    res.status(503).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true, entry: result.entry, backup: getBackupDashboardState() });
+});
+
+app.post('/api/admin/backup/test-ping', apiLimiter, requireAnyAdmin, async (_req, res) => {
+  const result = await testBackupGroupConnection();
+  if (!result.ok) {
+    res.status(503).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/admin/backup/auto', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const parsed = adminAutoBackupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Interval must be 15, 30, or 60 minutes.' });
+    return;
+  }
+  const backup = configureAutoBackup(parsed.data.enabled, parsed.data.intervalMinutes, req.adminActor || 'Admin');
+  res.json({ ok: true, backup });
+});
+
+app.get('/api/admin/backup/download', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const snapshot = buildUnifiedBackupSnapshot(req.adminActor || 'Admin');
+  const stamp = snapshot.exportedAt.replace(/[:.]/g, '-').slice(0, 19);
+  const filename = `playarena-backup-${stamp}.json`;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(JSON.stringify(snapshot, null, 2));
+});
+
+app.post('/api/admin/backup/restore-telegram', apiLimiter, requireAnyAdmin, async (req: AuthenticatedRequest, res) => {
+  const parsed = adminRestoreTgSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid Telegram file_id.' });
+    return;
+  }
+  const result = await restoreFromTelegramFileId(parsed.data.fileId, req.adminActor || 'Admin');
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, backup: getBackupDashboardState() });
+});
+
+app.post('/api/admin/backup/restore-upload', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const body = req.body as { snapshot?: unknown };
+  const candidate = body && typeof body === 'object' && 'snapshot' in body ? body.snapshot : req.body;
+  const result = restoreFromJsonObject(candidate, req.adminActor || 'Admin', 'JSON Upload');
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, backup: getBackupDashboardState() });
 });
 
 // Return clean JSON 404 for unknown API endpoints
@@ -436,6 +833,7 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 
 async function startServer() {
   const httpServer = http.createServer(app);
+  const gameWss = attachGameWebSocketServer(httpServer);
   let viteServer: { close: () => Promise<void> } | null = null;
 
   if (process.env.NODE_ENV !== 'production') {
@@ -472,6 +870,7 @@ async function startServer() {
   const shutdown = () => {
     const finish = () => process.exit(0);
     setTimeout(finish, 2000).unref();
+    gameWss.close();
     httpServer.close(() => {
       if (viteServer) {
         viteServer.close().finally(finish);

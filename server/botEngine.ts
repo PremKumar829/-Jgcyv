@@ -78,6 +78,15 @@ export interface BotUserProfile {
   lastActiveAt: number;
 }
 
+export interface BotGroupRecord {
+  chatId: string;
+  title: string;
+  username?: string;
+  addedByName?: string;
+  addedById?: string;
+  addedAt: number;
+}
+
 const MAX_USERS = 1000;
 const MAX_TASKS = 200;
 const MAX_SUBMISSIONS = 2000;
@@ -146,6 +155,8 @@ const activeClaims = new Map<string, ActiveClaim>(); // keyed by userId
 const submissions = new Map<string, BotSubmission>();
 const ledger: BotLedgerEntry[] = [];
 const withdrawals = new Map<string, BotWithdrawal>();
+const botGroups = new Map<string, BotGroupRecord>();
+const MAX_GROUPS = 500;
 
 let taskSeq = 107;
 let subSeq = 1001;
@@ -177,11 +188,11 @@ export function formatRemaining(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function getOrCreateBotUser(
+export function registerBotUser(
   userId: string | number,
   chatId: string | number,
   displayName?: string,
-): BotUserProfile {
+): { user: BotUserProfile; isNew: boolean; totalUsers: number } {
   const uid = String(userId);
   const cid = String(chatId);
   const existing = users.get(uid);
@@ -191,7 +202,7 @@ export function getOrCreateBotUser(
     existing.chatId = cid;
     existing.displayName = safeName;
     existing.lastActiveAt = Date.now();
-    return existing;
+    return { user: existing, isNew: false, totalUsers: users.size };
   }
 
   if (users.size >= MAX_USERS) {
@@ -209,7 +220,57 @@ export function getOrCreateBotUser(
     lastActiveAt: Date.now(),
   };
   users.set(uid, profile);
-  return profile;
+  return { user: profile, isNew: true, totalUsers: users.size };
+}
+
+export function getOrCreateBotUser(
+  userId: string | number,
+  chatId: string | number,
+  displayName?: string,
+): BotUserProfile {
+  return registerBotUser(userId, chatId, displayName).user;
+}
+
+export function recordBotGroupAdded(params: {
+  chatId: string | number;
+  title?: string;
+  username?: string;
+  addedByName?: string;
+  addedById?: string | number;
+}): { isNew: boolean; totalGroups: number; group: BotGroupRecord } {
+  const cid = String(params.chatId);
+  const existing = botGroups.get(cid);
+  const safeTitle = (params.title || existing?.title || `Group ${cid}`).slice(0, 100);
+  const safeUsername = params.username ? params.username.replace(/^@/, '').slice(0, 48) : existing?.username;
+  if (!existing && botGroups.size >= MAX_GROUPS) {
+    const oldestKey = botGroups.keys().next().value;
+    if (oldestKey) botGroups.delete(oldestKey);
+  }
+  const group: BotGroupRecord = {
+    chatId: cid,
+    title: safeTitle,
+    username: safeUsername,
+    addedByName: (params.addedByName || existing?.addedByName || 'Unknown').slice(0, 64),
+    addedById: params.addedById !== undefined ? String(params.addedById) : existing?.addedById,
+    addedAt: existing?.addedAt || Date.now(),
+  };
+  botGroups.set(cid, group);
+  return { isNew: !existing, totalGroups: botGroups.size, group };
+}
+
+export function recordBotGroupRemoved(chatId: string | number): {
+  existed: boolean;
+  totalGroups: number;
+  previous?: BotGroupRecord;
+} {
+  const cid = String(chatId);
+  const previous = botGroups.get(cid);
+  const existed = botGroups.delete(cid);
+  return { existed, totalGroups: botGroups.size, previous };
+}
+
+export function getBotGroupsCount(): number {
+  return botGroups.size;
 }
 
 export function toggleUserLang(userId: string): BotLang {
@@ -608,6 +669,7 @@ export function getBotStats() {
   }
   return {
     users: users.size,
+    groups: botGroups.size,
     openTasks: listOpenTasks().length,
     totalTasks: tasks.size,
     activeClaims: activeClaims.size,
@@ -616,3 +678,95 @@ export function getBotStats() {
     withdrawals: withdrawals.size,
   };
 }
+
+export interface BotStateSnapshot {
+  users: BotUserProfile[];
+  groups?: BotGroupRecord[];
+  tasks: BotTask[];
+  submissions: BotSubmission[];
+  ledger: BotLedgerEntry[];
+  withdrawals: BotWithdrawal[];
+  sequences: { taskSeq: number; subSeq: number; wdSeq: number };
+}
+
+export function exportBotStateSnapshot(): BotStateSnapshot {
+  return {
+    users: Array.from(users.values()).map((u) => ({ ...u, awaitingOtp: false })),
+    groups: Array.from(botGroups.values()).map((g) => ({ ...g })),
+    tasks: Array.from(tasks.values()).map((t) => ({ ...t })),
+    submissions: Array.from(submissions.values()).map((s) => ({ ...s })),
+    ledger: ledger.map((l) => ({ ...l })),
+    withdrawals: Array.from(withdrawals.values()).map((w) => ({ ...w })),
+    sequences: { taskSeq, subSeq, wdSeq },
+  };
+}
+
+export function restoreBotStateSnapshot(raw: Partial<BotStateSnapshot>): {
+  users: number;
+  tasks: number;
+  submissions: number;
+  ledger: number;
+  withdrawals: number;
+} {
+  if (Array.isArray(raw.users)) {
+    users.clear();
+    for (const u of raw.users.slice(0, MAX_USERS)) {
+      if (u && typeof u.userId === 'string' && typeof u.chatId === 'string') {
+        users.set(u.userId, { ...u, awaitingOtp: false });
+      }
+    }
+  }
+  if (Array.isArray(raw.groups)) {
+    botGroups.clear();
+    for (const g of raw.groups.slice(0, MAX_GROUPS)) {
+      if (g && typeof g.chatId === 'string' && typeof g.title === 'string') {
+        botGroups.set(g.chatId, { ...g });
+      }
+    }
+  }
+  if (Array.isArray(raw.tasks) && raw.tasks.length > 0) {
+    tasks.clear();
+    for (const t of raw.tasks.slice(0, MAX_TASKS)) {
+      if (t && typeof t.id === 'string' && typeof t.title === 'string') {
+        tasks.set(t.id, { ...t });
+      }
+    }
+  }
+  if (Array.isArray(raw.submissions)) {
+    submissions.clear();
+    for (const s of raw.submissions.slice(0, MAX_SUBMISSIONS)) {
+      if (s && typeof s.id === 'string' && typeof s.userId === 'string') {
+        submissions.set(s.id, { ...s });
+      }
+    }
+  }
+  if (Array.isArray(raw.ledger)) {
+    ledger.length = 0;
+    for (const l of raw.ledger.slice(-MAX_LEDGER)) {
+      if (l && typeof l.id === 'string' && typeof l.userId === 'string') {
+        ledger.push({ ...l });
+      }
+    }
+  }
+  if (Array.isArray(raw.withdrawals)) {
+    withdrawals.clear();
+    for (const w of raw.withdrawals.slice(0, MAX_WITHDRAWALS)) {
+      if (w && typeof w.id === 'string' && typeof w.userId === 'string') {
+        withdrawals.set(w.id, { ...w });
+      }
+    }
+  }
+  if (raw.sequences) {
+    if (Number.isInteger(raw.sequences.taskSeq)) taskSeq = Math.max(taskSeq, raw.sequences.taskSeq);
+    if (Number.isInteger(raw.sequences.subSeq)) subSeq = Math.max(subSeq, raw.sequences.subSeq);
+    if (Number.isInteger(raw.sequences.wdSeq)) wdSeq = Math.max(wdSeq, raw.sequences.wdSeq);
+  }
+  return {
+    users: users.size,
+    tasks: tasks.size,
+    submissions: submissions.size,
+    ledger: ledger.length,
+    withdrawals: withdrawals.size,
+  };
+}
+
