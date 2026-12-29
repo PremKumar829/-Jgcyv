@@ -214,7 +214,7 @@ export function registerBotUser(
     userId: uid,
     chatId: cid,
     displayName: safeName,
-    lang: 'hi',
+    lang: 'en',
     awaitingOtp: false,
     joinedAt: Date.now(),
     lastActiveAt: Date.now(),

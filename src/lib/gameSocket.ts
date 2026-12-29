@@ -4,6 +4,8 @@ import type {
   RoomActionEvent,
   RoomChatMessage,
   RoomSummary,
+  VoiceParticipant,
+  VoiceSignalEvent,
 } from '../gameTypes';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'offline';
@@ -12,6 +14,7 @@ export interface RoomJoinedPayload {
   room: RoomSummary;
   history: RoomActionEvent[];
   chat: RoomChatMessage[];
+  voicePeers?: VoiceParticipant[];
 }
 
 export interface GameSocketHandlers {
@@ -23,6 +26,8 @@ export interface GameSocketHandlers {
   onRoomRematch?: (room: RoomSummary) => void;
   onGameEvent?: (event: RoomActionEvent) => void;
   onChatMessage?: (message: RoomChatMessage) => void;
+  onVoicePeers?: (peers: VoiceParticipant[]) => void;
+  onVoiceSignal?: (signal: VoiceSignalEvent) => void;
   onError?: (message: string) => void;
 }
 
@@ -127,6 +132,14 @@ class GameSocketClient {
             case 'chat:message':
               this.handlers.onChatMessage?.(parsed.data as RoomChatMessage);
               break;
+            case 'voice:peers': {
+              const vp = parsed.data as { peers?: VoiceParticipant[] };
+              this.handlers.onVoicePeers?.(Array.isArray(vp.peers) ? vp.peers : []);
+              break;
+            }
+            case 'voice:signal':
+              this.handlers.onVoiceSignal?.(parsed.data as VoiceSignalEvent);
+              break;
             case 'room:error': {
               const e = parsed.data as { message: string };
               this.handlers.onError?.(e.message || 'Room error.');
@@ -210,6 +223,30 @@ class GameSocketClient {
 
   sendChat(text: string) {
     this.send('chat:send', { text });
+  }
+
+  sendVoiceNote(audioDataUrl: string, durationSec: number) {
+    this.send('chat:voice', { audioDataUrl, durationSec });
+  }
+
+  joinVoice(muted = false) {
+    this.send('voice:join', { muted });
+  }
+
+  leaveVoice() {
+    this.send('voice:leave');
+  }
+
+  updateVoiceState(state: { muted?: boolean; speaking?: boolean }) {
+    this.send('voice:state', state);
+  }
+
+  sendVoiceSignal(
+    toId: string,
+    signalType: 'offer' | 'answer' | 'ice',
+    payload: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit },
+  ) {
+    this.send('voice:signal', { toId, signalType, ...payload });
   }
 
   disconnect() {

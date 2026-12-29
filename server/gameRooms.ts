@@ -10,12 +10,14 @@ import type {
   RoomChatMessage,
   RoomPlayer,
   RoomSummary,
+  VoiceParticipant,
 } from '../src/gameTypes.ts';
 
 interface InternalRoom extends RoomSummary {
   seq: number;
   history: RoomActionEvent[];
   chat: RoomChatMessage[];
+  voicePeers: Map<string, VoiceParticipant>;
   recordedWinner: boolean;
 }
 
@@ -272,6 +274,27 @@ function broadcastRoom(roomId: string, type: string, data: unknown) {
   }
 }
 
+function getVoicePeersList(room: InternalRoom): VoiceParticipant[] {
+  return Array.from(room.voicePeers.values()).map((p) => ({ ...p }));
+}
+
+function broadcastVoicePeers(room: InternalRoom) {
+  broadcastRoom(room.id, 'voice:peers', { peers: getVoicePeersList(room) });
+}
+
+function sendToPlayerInRoom(roomId: string, targetPlayerId: string, type: string, data: unknown) {
+  for (const session of clients.values()) {
+    if (
+      session.roomId === roomId &&
+      session.playerId === targetPlayerId &&
+      session.ws.readyState === WebSocket.OPEN
+    ) {
+      sendJson(session.ws, type, data);
+      return;
+    }
+  }
+}
+
 function createRoomRecord(
   session: ClientSession,
   game: GameId,
@@ -316,6 +339,7 @@ function createRoomRecord(
     seq: 0,
     history: [],
     chat: [],
+    voicePeers: new Map(),
     recordedWinner: false,
   };
   rooms.set(room.id, room);
@@ -328,8 +352,13 @@ function detachPlayerFromRoom(session: ClientSession) {
   session.roomId = null;
   if (!room) return;
 
+  const removedFromVoice = room.voicePeers.delete(session.playerId);
+
   const player = room.players.find((p) => p.id === session.playerId);
-  if (!player) return;
+  if (!player) {
+    if (removedFromVoice) broadcastVoicePeers(room);
+    return;
+  }
 
   if (room.status === 'waiting') {
     room.players = room.players.filter((p) => p.id !== session.playerId);
@@ -360,7 +389,11 @@ function detachPlayerFromRoom(session: ClientSession) {
       room: toRoomSummary(room),
       history: room.history,
       chat: room.chat,
+      voicePeers: getVoicePeersList(room),
     });
+  }
+  if (removedFromVoice && rooms.has(room.id)) {
+    broadcastVoicePeers(room);
   }
 }
 
@@ -446,7 +479,11 @@ function upsertLeaderboard(player: RoomPlayer, game: GameId, didWin: boolean) {
 }
 
 export function attachGameWebSocketServer(httpServer: HttpServer) {
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws/games' });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws/games',
+    maxPayload: 1024 * 1024, // 1 MB to support compressed <=30s voice notes
+  });
 
   wss.on('connection', (ws: WebSocket, _req: IncomingMessage) => {
     const fallbackId = `P-${crypto.randomBytes(4).toString('hex')}`;
@@ -571,6 +608,7 @@ export function attachGameWebSocketServer(httpServer: HttpServer) {
               room: toRoomSummary(openRoom),
               history: openRoom.history,
               chat: openRoom.chat,
+              voicePeers: getVoicePeersList(openRoom),
             });
             broadcastRoom(openRoom.id, 'room:state', {
               room: toRoomSummary(openRoom),
@@ -631,6 +669,7 @@ export function attachGameWebSocketServer(httpServer: HttpServer) {
           room: toRoomSummary(target),
           history: target.history,
           chat: target.chat,
+          voicePeers: getVoicePeersList(target),
         });
         broadcastRoom(target.id, 'room:state', {
           room: toRoomSummary(target),
@@ -776,6 +815,132 @@ export function attachGameWebSocketServer(httpServer: HttpServer) {
         room.chat.push(chatMsg);
         if (room.chat.length > MAX_CHAT_PER_ROOM) room.chat.shift();
         broadcastRoom(room.id, 'chat:message', chatMsg);
+        return;
+      }
+
+      // --- Voice Message Recording Broadcast (<=30s compressed audio data URL) ---
+      if (type === 'chat:voice') {
+        if (!session.roomId) return;
+        if (!chatEnabled) {
+          sendJson(ws, 'room:error', { message: 'Voice & text chat is temporarily paused by admin.' });
+          return;
+        }
+        const room = rooms.get(session.roomId);
+        if (!room) return;
+        const audioDataUrl = typeof data.audioDataUrl === 'string' ? data.audioDataUrl.trim() : '';
+        if (
+          !audioDataUrl ||
+          audioDataUrl.length > 720_000 ||
+          !/^data:audio\/(webm|ogg|mp4|mpeg|wav|aac)(;codecs=[a-zA-Z0-9.,-]+)?;base64,[A-Za-z0-9+/=]+$/.test(
+            audioDataUrl,
+          )
+        ) {
+          sendJson(ws, 'room:error', { message: 'Invalid or too-large voice recording (max 30 sec).' });
+          return;
+        }
+        const rawDur = typeof data.durationSec === 'number' && Number.isFinite(data.durationSec)
+          ? data.durationSec
+          : 1;
+        const audioDurationSec = Math.max(1, Math.min(30, Math.round(rawDur)));
+
+        const voiceMsg: RoomChatMessage = {
+          id: `V-${crypto.randomBytes(3).toString('hex')}`,
+          senderId: session.playerId,
+          senderName: session.playerName,
+          text: `Voice message (${audioDurationSec}s)`,
+          timestamp: Date.now(),
+          kind: 'voice',
+          audioDataUrl,
+          audioDurationSec,
+        };
+        room.chat.push(voiceMsg);
+        // Keep memory tight: max 12 voice notes cached per room
+        let voiceCount = 0;
+        for (let i = room.chat.length - 1; i >= 0; i--) {
+          if (room.chat[i].kind === 'voice') {
+            voiceCount++;
+            if (voiceCount > 12) {
+              room.chat.splice(i, 1);
+            }
+          }
+        }
+        if (room.chat.length > MAX_CHAT_PER_ROOM) room.chat.shift();
+        broadcastRoom(room.id, 'chat:message', voiceMsg);
+        return;
+      }
+
+      // --- Real-Time WebRTC Voice Chat Presence & Signaling ---
+      if (type === 'voice:join') {
+        if (!session.roomId) return;
+        if (!chatEnabled) {
+          sendJson(ws, 'room:error', { message: 'Voice chat is temporarily paused by admin.' });
+          return;
+        }
+        const room = rooms.get(session.roomId);
+        if (!room) return;
+        room.voicePeers.set(session.playerId, {
+          playerId: session.playerId,
+          name: session.playerName,
+          photoUrl: session.photoUrl,
+          muted: Boolean(data.muted),
+          speaking: false,
+          joinedAt: Date.now(),
+        });
+        broadcastVoicePeers(room);
+        return;
+      }
+
+      if (type === 'voice:leave') {
+        if (!session.roomId) return;
+        const room = rooms.get(session.roomId);
+        if (!room) return;
+        if (room.voicePeers.delete(session.playerId)) {
+          broadcastVoicePeers(room);
+        }
+        return;
+      }
+
+      if (type === 'voice:state') {
+        if (!session.roomId) return;
+        const room = rooms.get(session.roomId);
+        if (!room) return;
+        const peer = room.voicePeers.get(session.playerId);
+        if (!peer) return;
+        if (typeof data.muted === 'boolean') {
+          peer.muted = data.muted;
+          if (peer.muted) peer.speaking = false;
+        }
+        if (typeof data.speaking === 'boolean' && !peer.muted) {
+          peer.speaking = data.speaking;
+        }
+        broadcastVoicePeers(room);
+        return;
+      }
+
+      if (type === 'voice:signal') {
+        if (!session.roomId) return;
+        const room = rooms.get(session.roomId);
+        if (!room) return;
+        const toId = typeof data.toId === 'string' ? data.toId.trim() : '';
+        const signalType = data.signalType;
+        if (!toId || toId === session.playerId) return;
+        if (signalType !== 'offer' && signalType !== 'answer' && signalType !== 'ice') return;
+        // Strict same-room voice-member isolation
+        if (!room.voicePeers.has(session.playerId) || !room.voicePeers.has(toId)) return;
+
+        const payload: Record<string, unknown> = {
+          fromId: session.playerId,
+          toId,
+          signalType,
+        };
+        if (data.sdp && typeof data.sdp === 'object') {
+          payload.sdp = data.sdp;
+        }
+        if (data.candidate && typeof data.candidate === 'object') {
+          payload.candidate = data.candidate;
+        }
+        if (JSON.stringify(payload).length > 32_000) return;
+        sendToPlayerInRoom(room.id, toId, 'voice:signal', payload);
         return;
       }
     });

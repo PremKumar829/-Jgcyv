@@ -228,11 +228,36 @@ export async function testBackupGroupConnection(): Promise<{ ok: boolean; error?
   }
 }
 
+export type TelegramButtonStyle = 'primary' | 'success' | 'danger';
+
 export interface TelegramInlineButton {
   text: string;
   url?: string;
   callback_data?: string;
   web_app?: { url: string };
+  style?: TelegramButtonStyle;
+}
+
+const BUTTON_STYLES: TelegramButtonStyle[] = ['primary', 'success', 'danger'];
+let styleCycleOffset = 0;
+
+/**
+ * Assigns vibrant rotating colors (blue/primary, green/success, red/danger)
+ * across every button row so colors change on every send & tap, avoiding
+ * identical adjacent buttons inside the same row.
+ */
+export function randomizeButtonStyles(rows: TelegramInlineButton[][]): TelegramInlineButton[][] {
+  styleCycleOffset = (styleCycleOffset + 1 + Math.floor(Math.random() * BUTTON_STYLES.length)) % BUTTON_STYLES.length;
+  let lastStyle: TelegramButtonStyle | null = null;
+  return rows.map((row, rIdx) =>
+    row.map((btn, cIdx) => {
+      const candidates = BUTTON_STYLES.filter((s) => s !== lastStyle);
+      const pickIdx = (styleCycleOffset + rIdx + cIdx + crypto.randomInt(0, candidates.length)) % candidates.length;
+      const chosen = candidates[pickIdx] || BUTTON_STYLES[(rIdx + cIdx) % BUTTON_STYLES.length];
+      lastStyle = chosen;
+      return { ...btn, style: chosen };
+    }),
+  );
 }
 
 export interface VerifiedTelegramUser {
@@ -277,20 +302,26 @@ export function getPublicAppUrl(): string | null {
   return null;
 }
 
-function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Record<string, unknown>>> {
-  return rows
+function sanitizeInlineKeyboard(
+  rows: TelegramInlineButton[][],
+  autoRandomizeColors = true,
+): Array<Array<Record<string, unknown>>> {
+  const styledRows = autoRandomizeColors ? randomizeButtonStyles(rows) : rows;
+  const validStyles = new Set<string>(BUTTON_STYLES);
+  return styledRows
     .map((row) =>
       row
         .map((btn): Record<string, unknown> | null => {
           const text = btn.text.slice(0, 64);
+          const styleProp = btn.style && validStyles.has(btn.style) ? { style: btn.style } : {};
           if (btn.callback_data) {
-            return { text, callback_data: btn.callback_data.slice(0, 64) };
+            return { text, callback_data: btn.callback_data.slice(0, 64), ...styleProp };
           }
           if (btn.web_app?.url) {
             try {
               const parsed = new URL(btn.web_app.url);
               if (parsed.protocol === 'https:') {
-                return { text, web_app: { url: btn.web_app.url } };
+                return { text, web_app: { url: btn.web_app.url }, ...styleProp };
               }
             } catch {
               return null;
@@ -300,7 +331,7 @@ function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Rec
             try {
               const parsed = new URL(btn.url);
               if (parsed.protocol === 'https:') {
-                return { text, url: btn.url };
+                return { text, url: btn.url, ...styleProp };
               }
             } catch {
               return null;
@@ -316,12 +347,18 @@ function sanitizeInlineKeyboard(rows: TelegramInlineButton[][]): Array<Array<Rec
 function buildReplyMarkup(options?: TelegramSendOptions): Record<string, unknown> | undefined {
   if (!options) return undefined;
   if (options.inlineKeyboard && options.inlineKeyboard.length > 0) {
-    const safeRows = sanitizeInlineKeyboard(options.inlineKeyboard);
+    const safeRows = sanitizeInlineKeyboard(options.inlineKeyboard, true);
     if (safeRows.length > 0) return { inline_keyboard: safeRows };
   }
   if (options.replyKeyboard && options.replyKeyboard.length > 0) {
+    styleCycleOffset = (styleCycleOffset + 1) % BUTTON_STYLES.length;
     return {
-      keyboard: options.replyKeyboard.map((row) => row.map((label) => ({ text: label.slice(0, 48) }))),
+      keyboard: options.replyKeyboard.map((row, rIdx) =>
+        row.map((label, cIdx) => ({
+          text: label.slice(0, 48),
+          style: BUTTON_STYLES[(styleCycleOffset + rIdx + cIdx + crypto.randomInt(0, 3)) % 3],
+        })),
+      ),
       resize_keyboard: true,
       is_persistent: true,
     };

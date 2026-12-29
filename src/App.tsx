@@ -5,7 +5,6 @@ import {
   ListOrdered,
   Megaphone,
   Radio,
-  ShieldCheck,
   UserCircle2,
   Zap,
 } from 'lucide-react';
@@ -19,8 +18,11 @@ import {
   type RoomChatMessage,
   type RoomPlayer,
   type RoomSummary,
+  type VoiceParticipant,
+  type VoiceSignalEvent,
 } from './gameTypes';
 import { fetchLobbyRest, gameSocket, type ConnectionState } from './lib/gameSocket';
+import { useRoomVoice } from './hooks/useRoomVoice';
 import { setSoundEnabled } from './lib/sound';
 import {
   initTelegramMiniAppUI,
@@ -36,6 +38,7 @@ import {
   RoomsView,
   WaitingRoomPanel,
 } from './components/RoomPanels';
+import { RoomVoiceBar } from './components/RoomVoiceBar';
 import { LudoGame } from './games/LudoGame';
 import { CarromGame } from './games/CarromGame';
 import { SnakesGame } from './games/SnakesGame';
@@ -112,6 +115,8 @@ export default function App() {
   const [lastEvent, setLastEvent] = useState<RoomActionEvent | null>(null);
   const [chat, setChat] = useState<RoomChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
+  const [voicePeers, setVoicePeers] = useState<VoiceParticipant[]>([]);
+  const [voiceSignal, setVoiceSignal] = useState<VoiceSignalEvent | null>(null);
   const [rematchKey, setRematchKey] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [dismissedAnnouncement, setDismissedAnnouncement] = useState<string | null>(null);
@@ -119,6 +124,8 @@ export default function App() {
   const profileRef = useRef<LocalPlayerProfile>(profile);
   profileRef.current = profile;
   const pendingRoomJoinRef = useRef<string | null>(null);
+  const secretTapCountRef = useRef(0);
+  const secretTapTimerRef = useRef<number | null>(null);
 
   const persistProfile = useCallback((next: LocalPlayerProfile) => {
     setProfile(next);
@@ -243,7 +250,7 @@ export default function App() {
         },
         onWelcome: (_serverId, snap) => setLobby(snap),
         onLobbyUpdate: (snap) => setLobby(snap),
-        onRoomJoined: ({ room, history, chat: roomChat }) => {
+        onRoomJoined: ({ room, history, chat: roomChat, voicePeers: vp }) => {
           const me = room.players.find((p) => p.id === profileRef.current.id);
           setActiveSession({
             game: room.game,
@@ -253,10 +260,12 @@ export default function App() {
             room,
           });
           setChat(roomChat);
+          setVoicePeers(Array.isArray(vp) ? vp : []);
           setLastEvent(history.length > 0 ? history[history.length - 1] : null);
         },
-        onRoomState: ({ room, chat: roomChat }) => {
+        onRoomState: ({ room, chat: roomChat, voicePeers: vp }) => {
           setChat(roomChat);
+          if (Array.isArray(vp)) setVoicePeers(vp);
           setActiveSession((prev) => {
             if (!prev || prev.mode !== 'online' || prev.room?.id !== room.id) return prev;
             const me = room.players.find((p) => p.id === profileRef.current.id);
@@ -282,6 +291,12 @@ export default function App() {
         },
         onChatMessage: (msg) => {
           setChat((prev) => [...prev.slice(-39), msg]);
+        },
+        onVoicePeers: (peers) => {
+          setVoicePeers(peers);
+        },
+        onVoiceSignal: (signal) => {
+          setVoiceSignal({ ...signal });
         },
         onError: (msg) => showNotice(msg),
       },
@@ -389,6 +404,8 @@ export default function App() {
 
     setLastEvent(null);
     setChat([]);
+    setVoicePeers([]);
+    setVoiceSignal(null);
     setRematchKey((k) => k + 1);
     setActiveSession({
       game,
@@ -406,7 +423,35 @@ export default function App() {
     setActiveSession(null);
     setLastEvent(null);
     setChat([]);
+    setVoicePeers([]);
+    setVoiceSignal(null);
   };
+
+  const handleLocalVoiceNote = useCallback(
+    (audioDataUrl: string, durationSec: number) => {
+      const msg: RoomChatMessage = {
+        id: `LV-${Date.now().toString(36)}`,
+        senderId: profileRef.current.id,
+        senderName: profileRef.current.name,
+        text: `Voice message (${durationSec}s)`,
+        timestamp: Date.now(),
+        kind: 'voice',
+        audioDataUrl,
+        audioDurationSec: durationSec,
+      };
+      setChat((prev) => [...prev.slice(-19), msg]);
+    },
+    [],
+  );
+
+  const onlineRoomId = activeSession?.mode === 'online' ? activeSession.room?.id ?? null : null;
+  const voice = useRoomVoice(
+    onlineRoomId,
+    profile.id,
+    voicePeers,
+    voiceSignal,
+    handleLocalVoiceNote,
+  );
 
   const handleFinish = useCallback(
     (winnerSeat: number) => {
@@ -471,14 +516,17 @@ export default function App() {
     if (!activeSession) return null;
     if (activeSession.mode === 'online' && activeSession.room?.status === 'waiting') {
       return (
-        <WaitingRoomPanel
-          room={activeSession.room}
-          myPlayerId={profile.id}
-          onStart={(fill) => gameSocket.startRoom(fill)}
-          onLeave={handleLeaveSession}
-          chat={chat}
-          onSendChat={(text) => gameSocket.sendChat(text)}
-        />
+        <div className="space-y-4">
+          <RoomVoiceBar voice={voice} peers={voicePeers} myPlayerId={profile.id} />
+          <WaitingRoomPanel
+            room={activeSession.room}
+            myPlayerId={profile.id}
+            onStart={(fill) => gameSocket.startRoom(fill)}
+            onLeave={handleLeaveSession}
+            chat={chat}
+            onSendChat={(text) => gameSocket.sendChat(text)}
+          />
+        </div>
       );
     }
 
@@ -494,14 +542,18 @@ export default function App() {
     };
 
     return (
-      <div className="space-y-6">
+      <div className="space-y-5">
+        {activeSession.mode === 'online' && (
+          <RoomVoiceBar voice={voice} peers={voicePeers} myPlayerId={profile.id} />
+        )}
+
         {activeSession.game === 'ludo' && <LudoGame {...commonProps} />}
         {activeSession.game === 'carrom' && <CarromGame {...commonProps} />}
         {activeSession.game === 'snakes' && <SnakesGame {...commonProps} />}
         {activeSession.game === 'connect4' && <Connect4Game {...commonProps} />}
         {activeSession.game === 'tictactoe' && <TicTacToeGame {...commonProps} />}
 
-        {activeSession.mode === 'online' && (
+        {activeSession.mode === 'online' ? (
           <div className="max-w-md">
             <RoomChatBox
               chat={chat}
@@ -509,6 +561,32 @@ export default function App() {
               setChatInput={setChatInput}
               onSend={handleSendChat}
             />
+          </div>
+        ) : (
+          <div className="max-w-md space-y-3">
+            <RoomVoiceBar voice={voice} peers={voicePeers} myPlayerId={profile.id} isOnline={false} />
+            {chat.length > 0 && (
+              <RoomChatBox
+                chat={chat}
+                chatInput={chatInput}
+                setChatInput={setChatInput}
+                onSend={(e) => {
+                  e.preventDefault();
+                  if (!chatInput.trim()) return;
+                  setChat((prev) => [
+                    ...prev.slice(-19),
+                    {
+                      id: `LT-${Date.now().toString(36)}`,
+                      senderId: profile.id,
+                      senderName: profile.name,
+                      text: chatInput.trim(),
+                      timestamp: Date.now(),
+                    },
+                  ]);
+                  setChatInput('');
+                }}
+              />
+            )}
           </div>
         )}
       </div>
@@ -520,8 +598,27 @@ export default function App() {
     { id: 'rooms', label: 'Rooms', icon: Radio },
     { id: 'leaderboard', label: 'Ranks', icon: ListOrdered },
     { id: 'profile', label: 'Profile', icon: UserCircle2 },
-    { id: 'admin', label: 'Admin', icon: ShieldCheck },
   ];
+
+  const handleBrandClick = () => {
+    if (activeSession) {
+      handleLeaveSession();
+      setTab('lobby');
+      return;
+    }
+    // Silent 5-tap secret entry to the auth-locked Admin Panel (invisible to normal users)
+    secretTapCountRef.current += 1;
+    if (secretTapTimerRef.current !== null) window.clearTimeout(secretTapTimerRef.current);
+    if (secretTapCountRef.current >= 5) {
+      secretTapCountRef.current = 0;
+      setTab('admin');
+      return;
+    }
+    secretTapTimerRef.current = window.setTimeout(() => {
+      secretTapCountRef.current = 0;
+    }, 2200);
+    setTab('lobby');
+  };
 
   return (
     <div className="min-h-screen bg-[#F6F5F1] text-stone-900 flex flex-col">
@@ -530,10 +627,7 @@ export default function App() {
         <div className="max-w-[1200px] mx-auto h-16 px-4 sm:px-6 flex items-center justify-between gap-8">
           <button
             type="button"
-            onClick={() => {
-              if (activeSession) handleLeaveSession();
-              setTab('lobby');
-            }}
+            onClick={handleBrandClick}
             className="text-xl font-bold tracking-tight text-stone-900 whitespace-nowrap shrink-0"
           >
             PlayArena
@@ -684,7 +778,7 @@ export default function App() {
       </main>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-stone-200 grid grid-cols-5 h-14">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-stone-200 grid grid-cols-4 h-14">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = !activeSession && tab === item.id;

@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
+  Pause,
+  Play,
   RefreshCw,
   Send,
   ShieldCheck,
@@ -368,6 +371,94 @@ export function WaitingRoomPanel({
   );
 }
 
+function VoiceMessageBubble({ message }: { message: RoomChatMessage }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [progress, setProgress] = useState(0);
+
+  if (!message.audioDataUrl) return null;
+
+  const togglePlay = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (playing) {
+      el.pause();
+    } else {
+      el.play().catch(() => setPlaying(false));
+    }
+  };
+
+  const handleDownload = () => {
+    if (!message.audioDataUrl) return;
+    const ext = message.audioDataUrl.includes('mp4')
+      ? 'm4a'
+      : message.audioDataUrl.includes('ogg')
+        ? 'ogg'
+        : 'webm';
+    const a = document.createElement('a');
+    a.href = message.audioDataUrl;
+    a.download = `playarena-voice-${message.id}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const durLabel = `${message.audioDurationSec ?? 1}s`;
+
+  return (
+    <div className="space-y-1">
+      <div className="text-xs font-semibold text-stone-900">{message.senderName}</div>
+      <div className="flex items-center gap-2 rounded-xl bg-emerald-50 border border-emerald-200 px-2.5 py-2">
+        <button
+          type="button"
+          onClick={togglePlay}
+          aria-label={playing ? 'Pause voice note' : 'Play voice note'}
+          className="w-8 h-8 rounded-full bg-emerald-700 text-white hover:bg-emerald-800 inline-flex items-center justify-center shrink-0"
+        >
+          {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+        </button>
+        <div className="flex-1 min-w-0 space-y-1">
+          <div className="h-1.5 rounded-full bg-emerald-200 overflow-hidden">
+            <div
+              className="h-full bg-emerald-700 transition-all duration-100"
+              style={{ width: `${Math.round(progress * 100)}%` }}
+            />
+          </div>
+          <div className="text-[11px] font-mono text-emerald-900 tabular-nums">
+            Voice · {durLabel}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={handleDownload}
+          aria-label="Download voice note"
+          className="p-1.5 rounded-lg text-emerald-800 hover:bg-emerald-100 shrink-0"
+        >
+          <Download className="w-3.5 h-3.5" />
+        </button>
+        <audio
+          ref={audioRef}
+          src={message.audioDataUrl}
+          preload="metadata"
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => {
+            setPlaying(false);
+            setProgress(0);
+          }}
+          onTimeUpdate={(e) => {
+            const el = e.currentTarget;
+            if (el.duration && Number.isFinite(el.duration)) {
+              setProgress(Math.min(1, el.currentTime / el.duration));
+            }
+          }}
+          className="hidden"
+        />
+      </div>
+    </div>
+  );
+}
+
 export function RoomChatBox({
   chat,
   chatInput,
@@ -386,14 +477,18 @@ export function RoomChatBox({
       </div>
       <div className="flex-1 overflow-y-auto p-4 space-y-2.5 min-h-[160px]">
         {chat.length === 0 ? (
-          <p className="text-xs text-stone-500">Say hello to the table.</p>
+          <p className="text-xs text-stone-500">Say hello or send a voice note to the table.</p>
         ) : (
-          chat.map((m) => (
-            <div key={m.id} className="text-sm">
-              <span className="font-semibold text-stone-900">{m.senderName}: </span>
-              <span className="text-stone-700">{m.text}</span>
-            </div>
-          ))
+          chat.map((m) =>
+            m.kind === 'voice' && m.audioDataUrl ? (
+              <VoiceMessageBubble key={m.id} message={m} />
+            ) : (
+              <div key={m.id} className="text-sm">
+                <span className="font-semibold text-stone-900">{m.senderName}: </span>
+                <span className="text-stone-700">{m.text}</span>
+              </div>
+            ),
+          )
         )}
       </div>
       <form onSubmit={onSend} className="p-3 border-t border-stone-200 flex gap-2">

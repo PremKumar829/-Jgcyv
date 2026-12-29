@@ -58,6 +58,26 @@ export interface RoomChatMessage {
   senderName: string;
   text: string;
   timestamp: number;
+  kind?: 'text' | 'voice';
+  audioDataUrl?: string;
+  audioDurationSec?: number;
+}
+
+export interface VoiceParticipant {
+  playerId: string;
+  name: string;
+  photoUrl?: string;
+  muted: boolean;
+  speaking: boolean;
+  joinedAt: number;
+}
+
+export interface VoiceSignalEvent {
+  fromId: string;
+  toId: string;
+  signalType: 'offer' | 'answer' | 'ice';
+  sdp?: Record<string, unknown>;
+  candidate?: Record<string, unknown>;
 }
 
 export interface LeaderboardEntry {
