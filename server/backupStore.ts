@@ -12,6 +12,7 @@ import {
 } from './gameRooms.ts';
 import {
   downloadTelegramFileText,
+  getPinnedBackupFileFromGroup,
   getTelegramBackupGroupId,
   sendBackupDocumentToGroup,
 } from './telegram.ts';
@@ -286,12 +287,19 @@ export async function restoreFromTelegramFileId(
   fileId: string | undefined,
   actor: string,
 ): Promise<{ ok: true; restoredCounts: Partial<PlayArenaBackupCounts>; filename: string } | { ok: false; error: string }> {
-  const chosenId =
+  let chosenId =
     fileId?.trim() || backupHistory.find((h) => Boolean(h.fileId))?.fileId || '';
+  if (!chosenId) {
+    const pinned = await getPinnedBackupFileFromGroup();
+    if (pinned.ok) {
+      chosenId = pinned.fileId;
+      recordIncomingGroupBackupFile(pinned.fileId, pinned.filename, pinned.messageId, pinned.fileSize);
+    }
+  }
   if (!chosenId) {
     return {
       ok: false,
-      error: 'No tracked Telegram backup file_id found yet. Send a backup first or reply /restore to a .json backup in the database group.',
+      error: 'No pinned Telegram backup found yet. Send /backup in your database group or reply /restore to a .json backup file.',
     };
   }
 
@@ -388,14 +396,33 @@ export function getBackupDashboardState() {
   };
 }
 
-// Debounced cloud sync to Telegram DB Group (keeps Render RAM/CPU light, zero spam!)
+// Automatically restores the latest pinned backup from the Telegram DB Group on server boot/crash recovery
+export async function autoRestorePinnedBackupOnStartup(): Promise<void> {
+  if (!getTelegramBackupGroupId()) return;
+  const pinned = await getPinnedBackupFileFromGroup();
+  if (!pinned.ok) {
+    console.log(`[Auto-Recovery] Skipped: ${pinned.error}`);
+    return;
+  }
+  recordIncomingGroupBackupFile(pinned.fileId, pinned.filename, pinned.messageId, pinned.fileSize);
+  const res = await restoreFromTelegramFileId(pinned.fileId, 'Auto-Recovery (Boot)');
+  if (res.ok) {
+    console.log(
+      `[Auto-Recovery] Restored ${res.filename}: players=${res.restoredCounts.players ?? 0}, coins/profiles=${res.restoredCounts.economies ?? 0}, matches=${res.restoredCounts.matchHistory ?? 0}`,
+    );
+  } else {
+    console.log(`[Auto-Recovery] Failed: ${res.error}`);
+  }
+}
+
+// Debounced cloud sync to Telegram DB Group (keeps Render RAM/CPU light & always pins newest snapshot!)
 let dirtySyncTimer: NodeJS.Timeout | null = null;
 registerFeaturesDirtyHook(() => {
   if (!getTelegramBackupGroupId() || dirtySyncTimer) return;
   dirtySyncTimer = setTimeout(() => {
     dirtySyncTimer = null;
-    runTelegramBackupNow('Auto-CloudSync', { pin: false, source: 'auto' }).catch(() => {});
-  }, 3 * 60 * 1000);
+    runTelegramBackupNow('Auto-CloudSync', { pin: true, source: 'auto' }).catch(() => {});
+  }, 2 * 60 * 1000);
   dirtySyncTimer.unref();
 });
 

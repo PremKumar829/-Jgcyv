@@ -85,6 +85,7 @@ import {
   verifyAdminSessionToken,
 } from './server/adminAuth.ts';
 import {
+  autoRestorePinnedBackupOnStartup,
   buildUnifiedBackupSnapshot,
   configureAutoBackup,
   getBackupDashboardState,
@@ -1145,18 +1146,24 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`TaskDesk server running on http://localhost:${PORT} (0.0.0.0:${PORT})`);
+    autoRestorePinnedBackupOnStartup().catch(() => {});
   });
 
   const shutdown = () => {
     const finish = () => process.exit(0);
-    setTimeout(finish, 2000).unref();
+    setTimeout(finish, 3500).unref();
     gameWss.close();
-    httpServer.close(() => {
-      if (viteServer) {
-        viteServer.close().finally(finish);
-      } else {
-        finish();
-      }
+    const savePromise = getTelegramStatus().configured
+      ? runTelegramBackupNow('Shutdown-AutoSave', { pin: true, source: 'auto' }).catch(() => {})
+      : Promise.resolve();
+    savePromise.finally(() => {
+      httpServer.close(() => {
+        if (viteServer) {
+          viteServer.close().finally(finish);
+        } else {
+          finish();
+        }
+      });
     });
   };
   process.once('SIGTERM', shutdown);

@@ -41,6 +41,7 @@ import {
   escapeTelegramHtml,
   getPublicAppUrl,
   getTelegramBotId,
+  getTelegramBotUsername,
   isAdminOrOwnerTelegramUser,
   isAuthorizedTelegramAdmin,
   isOwnerTelegramUser,
@@ -440,8 +441,9 @@ function buildMainMenuView(userName: string, isOwnerOrAdmin: boolean): {
     [
       { text: 'ǫᴜɪᴢ', web_app: { url: makeUrl('quiz') } },
       { text: 'ᴅᴀɪʟʏ', callback_data: 'feat:daily' },
-      { text: 'ʟᴏʙʙʏ', web_app: { url: makeUrl() } },
+      { text: 'ɪɴᴠɪᴛᴇ', callback_data: 'feat:referral' },
     ],
+    [{ text: 'ʟᴏʙʙʏ', web_app: { url: makeUrl() } }],
   ];
 
   // Hidden & strictly visible ONLY to verified Owner/Admin Telegram IDs
@@ -450,6 +452,46 @@ function buildMainMenuView(userName: string, isOwnerOrAdmin: boolean): {
   }
 
   return { text, buttons };
+}
+
+async function sendReferralInviteCard(
+  chatId: number | string,
+  userId: string,
+  displayName: string,
+): Promise<void> {
+  const eco = getEconomySnapshot(`TG-${userId}`, displayName);
+  const botUsername = await getTelegramBotUsername();
+  const link = botUsername
+    ? `https://t.me/${botUsername}?start=ref_${userId}`
+    : `Send /start ref_${userId}`;
+  const shareUrl = botUsername
+    ? `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent('Play Ludo, Carrom & Quiz live with voice chat on PlayArena! Join using my link to claim +75 bonus coins:')}`
+    : undefined;
+
+  const text = [
+    `<blockquote>🤝 <b>ɪɴᴠɪᴛᴇ &amp; ᴇᴀʀɴ • ᴘʟᴀʏᴀʀᴇɴᴀ</b></blockquote>`,
+    `<blockquote>🔗 <b>ʏᴏᴜʀ ʟɪɴᴋ:</b>`,
+    `<code>${escapeTelegramHtml(link)}</code>`,
+    ``,
+    `👥 <b>ɪɴᴠɪᴛᴇꜱ:</b> ${eco.referralsCount}`,
+    `💰 <b>ᴄᴏɪɴꜱ:</b> ${eco.coins}`,
+    `🏅 <b>ʙᴀᴅɢᴇ:</b> ${escapeTelegramHtml(eco.badge || 'Player')}`,
+    `🎁 <b>ʀᴇᴡᴀʀᴅ:</b> You get <b>+120 Coins</b> · Friend gets <b>+75 Coins</b></blockquote>`,
+  ].join('\n');
+
+  const buttons: TelegramInlineButton[][] = [];
+  if (shareUrl) {
+    buttons.push([{ text: 'ꜱʜᴀʀᴇ ʟɪɴᴋ', url: shareUrl }]);
+  }
+  const baseUrl = getPublicAppUrl();
+  if (baseUrl && baseUrl.startsWith('https://')) {
+    buttons.push([{ text: 'ʟᴏʙʙʏ', web_app: { url: baseUrl } }]);
+  }
+
+  await sendChatMessage(chatId, text, {
+    parseMode: 'HTML',
+    inlineKeyboard: buttons.length > 0 ? buttons : undefined,
+  });
 }
 
 function getMenuKeyboard(_lang: BotLang): string[][] {
@@ -1002,6 +1044,12 @@ async function handleCallbackQuery(
     return;
   }
 
+  if (data === 'feat:referral') {
+    await answerCallbackQuery(queryId, 'Your invite link');
+    await sendReferralInviteCard(chatId as number, user.userId, user.displayName);
+    return;
+  }
+
   await answerCallbackQuery(queryId);
 }
 
@@ -1311,10 +1359,64 @@ export async function handleTelegramWebhookUpdate(
   if (cmd === '/start' || cmd === '/help' || cmd === '/play' || cmd === '/games') {
     if (cmd === '/start' && /^ref_\d+$/i.test(args)) {
       const refRes = recordReferral(`TG-${String(fromId)}`, args, user.displayName);
-      if (refRes.ok) {
+      if (refRes.ok && refRes.referrerChatId) {
+        const refName = refRes.referrerEconomy?.name || 'your friend';
+        const botUsername = await getTelegramBotUsername();
+        const myLink = botUsername ? `https://t.me/${botUsername}?start=ref_${String(fromId)}` : '';
+
+        // 1) Message to the NEW USER who joined via the referral link
+        const newUserButtons: TelegramInlineButton[][] = myLink
+          ? [
+              [
+                {
+                  text: 'ꜱʜᴀʀᴇ ᴍʏ ʟɪɴᴋ',
+                  url: `https://t.me/share/url?url=${encodeURIComponent(myLink)}&text=${encodeURIComponent('Play live games with voice chat on PlayArena! Join using my link for +75 bonus coins:')}`,
+                },
+              ],
+            ]
+          : [];
         await sendChatMessage(
           chatId as number,
-          '🎁 Referral bonus unlocked: +75 Coins!',
+          [
+            `<blockquote>🎉 <b>ᴡᴇʟᴄᴏᴍᴇ • ʀᴇꜰᴇʀʀᴀʟ ʙᴏɴᴜꜱ</b></blockquote>`,
+            `<blockquote>✅ You joined via <b>${escapeTelegramHtml(refName)}</b>'s referral link!`,
+            `💰 <b>Bonus Unlocked:</b> +75 Coins`,
+            `🪙 <b>Your Balance:</b> ${refRes.newUserEconomy?.coins ?? 175} Coins`,
+            `🤝 Invite friends with /referral to earn <b>+120 Coins</b> each!</blockquote>`,
+          ].join('\n'),
+          {
+            parseMode: 'HTML',
+            inlineKeyboard: newUserButtons.length > 0 ? newUserButtons : undefined,
+          },
+        );
+
+        // 2) Message to the REFERRER whose link was used
+        const joinedUsername = formatUsernameText(from.username);
+        const refLink = botUsername ? `https://t.me/${botUsername}?start=ref_${refRes.referrerChatId}` : '';
+        const refButtons: TelegramInlineButton[][] = refLink
+          ? [
+              [
+                {
+                  text: 'ɪɴᴠɪᴛᴇ ᴍᴏʀᴇ',
+                  url: `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Play live games with voice chat on PlayArena! Join using my link for +75 bonus coins:')}`,
+                },
+              ],
+            ]
+          : [];
+        await sendChatMessage(
+          refRes.referrerChatId,
+          [
+            `<blockquote>🎊 <b>ɴᴇᴡ ʀᴇꜰᴇʀʀᴀʟ ᴊᴏɪɴᴇᴅ!</b></blockquote>`,
+            `<blockquote>👤 <b>${formatUserLinkHtml(from, user.displayName)}</b> (${joinedUsername}) just joined using your link!`,
+            `💰 <b>Reward Earned:</b> +120 Coins · +60 XP`,
+            `👥 <b>Total Invites:</b> ${refRes.referrerEconomy?.referralsCount ?? 1}`,
+            `🪙 <b>Your Balance:</b> ${refRes.referrerEconomy?.coins ?? 0} Coins`,
+            `🏅 <b>Badge:</b> ${escapeTelegramHtml(refRes.referrerEconomy?.badge || 'Player')}</blockquote>`,
+          ].join('\n'),
+          {
+            parseMode: 'HTML',
+            inlineKeyboard: refButtons.length > 0 ? refButtons : undefined,
+          },
         );
       }
     }
@@ -1364,22 +1466,7 @@ export async function handleTelegramWebhookUpdate(
   }
 
   if (cmd === '/referral' || cmd === '/invite') {
-    const eco = getEconomySnapshot(`TG-${user.userId}`, user.displayName);
-    const botUsername = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') || '';
-    const link = botUsername
-      ? `https://t.me/${botUsername}?start=ref_${user.userId}`
-      : `Send /start ref_${user.userId} to your friend`;
-    await sendChatMessage(
-      chatId as number,
-      [
-        `<blockquote>🤝 <b>ɪɴᴠɪᴛᴇ &amp; ᴇᴀʀɴ</b></blockquote>`,
-        `<blockquote>• Link: <code>${escapeTelegramHtml(link)}</code>`,
-        `• Invites: <b>${eco.referralsCount}</b>`,
-        `• Badge: <b>${escapeTelegramHtml(eco.badge || 'Player')}</b>`,
-        `• Reward: <b>+120 coins</b> per invite</blockquote>`,
-      ].join('\n'),
-      { parseMode: 'HTML' },
-    );
+    await sendReferralInviteCard(chatId as number, user.userId, user.displayName);
     return;
   }
 

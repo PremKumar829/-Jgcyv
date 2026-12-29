@@ -227,6 +227,9 @@ export function claimDailyBonus(playerId: string, name?: string): {
 export function recordReferral(newUserId: string, referrerRawId: string, newUserName?: string): {
   ok: boolean;
   referrerId?: string;
+  referrerChatId?: string;
+  referrerEconomy?: PlayerEconomyRecord;
+  newUserEconomy?: PlayerEconomyRecord;
 } {
   const cleanRef = referrerRawId.replace(/^ref_/i, '').trim();
   if (!/^\d+$/.test(cleanRef)) return { ok: false };
@@ -248,7 +251,13 @@ export function recordReferral(newUserId: string, referrerRawId: string, newUser
   refEco.updatedAt = Date.now();
   markDirty();
 
-  return { ok: true, referrerId: refId };
+  return {
+    ok: true,
+    referrerId: refId,
+    referrerChatId: cleanRef,
+    referrerEconomy: { ...refEco },
+    newUserEconomy: { ...newEco },
+  };
 }
 
 export function unlockOrSelectTheme(

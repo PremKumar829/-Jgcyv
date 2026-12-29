@@ -152,6 +152,57 @@ export async function sendBackupDocumentToGroup(
 }
 
 /**
+ * Reads the currently pinned message inside TELEGRAM_BACKUP_GROUP_ID via getChat
+ * and returns the latest .json backup document's file_id for automatic crash recovery.
+ */
+export async function getPinnedBackupFileFromGroup(): Promise<{
+  ok: true;
+  fileId: string;
+  filename: string;
+  messageId?: number;
+  fileSize?: number;
+} | { ok: false; error: string }> {
+  const { botToken, groupId } = getTelegramEnv();
+  if (!botToken || !groupId) {
+    return { ok: false, error: 'Telegram backup group not configured.' };
+  }
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getChat?chat_id=${encodeURIComponent(groupId)}`,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: {
+        pinned_message?: {
+          message_id?: number;
+          document?: { file_id?: string; file_name?: string; file_size?: number };
+        };
+      };
+      description?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.description || `Telegram API error (${res.status})` };
+    }
+    const pinned = data.result?.pinned_message;
+    const doc = pinned?.document;
+    const fileId = doc?.file_id;
+    const filename = doc?.file_name || 'playarena-backup.json';
+    if (!fileId || !filename.toLowerCase().endsWith('.json')) {
+      return { ok: false, error: 'No pinned .json backup found in the Telegram database group.' };
+    }
+    return {
+      ok: true,
+      fileId,
+      filename,
+      messageId: pinned?.message_id,
+      fileSize: doc?.file_size,
+    };
+  } catch {
+    return { ok: false, error: 'Failed to reach Telegram Bot API.' };
+  }
+}
+
+/**
  * Downloads a JSON backup document strictly from https://api.telegram.org
  * using its Bot API file_id (max 5 MB safety limit).
  */
@@ -283,6 +334,27 @@ export function getTelegramBotId(): string | null {
   if (idx <= 0) return null;
   const candidate = botToken.slice(0, idx).trim();
   return /^\d+$/.test(candidate) ? candidate : null;
+}
+
+let cachedBotUsername: string | null = null;
+export async function getTelegramBotUsername(): Promise<string> {
+  const fromEnv = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '');
+  if (fromEnv) return fromEnv;
+  if (cachedBotUsername) return cachedBotUsername;
+  const { botToken } = getTelegramEnv();
+  if (!botToken) return '';
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`);
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { username?: string };
+    };
+    const u = data.ok && typeof data.result?.username === 'string' ? data.result.username.replace(/^@/, '').trim() : '';
+    if (u) cachedBotUsername = u;
+    return u;
+  } catch {
+    return '';
+  }
 }
 
 export function getPublicAppUrl(): string | null {
