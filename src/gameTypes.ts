@@ -1,4 +1,4 @@
-export type GameId = 'ludo' | 'carrom' | 'snakes' | 'connect4' | 'tictactoe';
+export type GameId = 'ludo' | 'carrom' | 'snakes' | 'connect4' | 'tictactoe' | 'reaction' | 'quiz';
 
 export type PlayMode = 'online' | 'bot' | 'local';
 
@@ -34,11 +34,21 @@ export interface RoomSummary {
   hostId: string;
   hostName: string;
   isPrivate: boolean;
+  locked?: boolean;
+  spectatorCount?: number;
   maxPlayers: number;
   status: RoomStatus;
   players: RoomPlayer[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface RoomReactionEvent {
+  id: string;
+  senderId: string;
+  senderName: string;
+  emoji: string;
+  timestamp: number;
 }
 
 export interface RoomActionEvent {
@@ -191,6 +201,36 @@ export const GAME_CATALOG: GameCatalogItem[] = [
       'Players take turns placing walnut X and ivory O marks on the 3×3 grid.',
       'First to align three marks in a row, column, or diagonal wins immediately.',
       'Use Quick Rematch for consecutive rounds.',
+    ],
+  },
+  {
+    id: 'reaction',
+    title: 'Reaction Duel',
+    subtitle: 'Fast 5-round reflex showdown. Tap the second the signal turns green.',
+    playersLabel: '2 Players',
+    minPlayers: 2,
+    maxPlayers: 2,
+    avgDuration: '1 min',
+    coverImage: 'gradient:amber-red',
+    rules: [
+      'Wait while the arena glows red — tapping too early gives your opponent the round.',
+      'The instant it flips green, tap faster than your rival to score.',
+      'First player to win 3 rounds claims the match and bonus coins.',
+    ],
+  },
+  {
+    id: 'quiz',
+    title: 'Quiz Battle',
+    subtitle: 'Fast 7-question trivia duel across gaming, tech, sports, and world facts.',
+    playersLabel: '2 Players',
+    minPlayers: 2,
+    maxPlayers: 2,
+    avgDuration: '2 min',
+    coverImage: 'gradient:indigo-cyan',
+    rules: [
+      'Both players answer the same trivia prompt with a 12-second countdown.',
+      'Correct answers earn points plus a speed bonus.',
+      'Highest score after 7 questions wins the trophy.',
     ],
   },
 ];

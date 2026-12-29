@@ -12,12 +12,15 @@ import type {
   RoomSummary,
   VoiceParticipant,
 } from '../src/gameTypes.ts';
+import { rewardMatchCompletion } from './featuresStore.ts';
 
 interface InternalRoom extends RoomSummary {
   seq: number;
   history: RoomActionEvent[];
   chat: RoomChatMessage[];
   voicePeers: Map<string, VoiceParticipant>;
+  spectators: Set<string>;
+  locked: boolean;
   recordedWinner: boolean;
 }
 
@@ -67,7 +70,10 @@ export interface GameStateSnapshot {
   rooms: RoomSummary[];
 }
 
-const VALID_GAMES = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+const VALID_GAMES = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz']);
+const PARTY_VOICE_ROOM_ID = 'VOICE-PARTY-LOBBY';
+const partyVoicePeers = new Map<string, VoiceParticipant>();
+const ALLOWED_REACTIONS = new Set(['😂', '🔥', '👏', '😎', 'GG', '❤️', '😮', '🏆']);
 const MAX_ROOMS = 80;
 const MAX_HISTORY_PER_ROOM = 200;
 const MAX_CHAT_PER_ROOM = 40;
@@ -204,6 +210,8 @@ function toRoomSummary(room: InternalRoom): RoomSummary {
     hostId: room.hostId,
     hostName: room.hostName,
     isPrivate: room.isPrivate,
+    locked: Boolean(room.locked),
+    spectatorCount: room.spectators.size,
     maxPlayers: room.maxPlayers,
     status: room.status,
     players: room.players.map((p) => ({ ...p })),
@@ -309,7 +317,7 @@ function createRoomRecord(
     }
   }
 
-  const maxSeats = game === 'carrom' || game === 'connect4' || game === 'tictactoe'
+  const maxSeats = game === 'carrom' || game === 'connect4' || game === 'tictactoe' || game === 'reaction' || game === 'quiz'
     ? 2
     : Math.min(4, Math.max(2, Math.round(maxPlayers || 4)));
 
@@ -321,6 +329,8 @@ function createRoomRecord(
     hostId: session.playerId,
     hostName: session.playerName,
     isPrivate,
+    locked: false,
+    spectators: new Set(),
     maxPlayers: maxSeats,
     status: 'waiting',
     players: [
@@ -347,11 +357,18 @@ function createRoomRecord(
 }
 
 function detachPlayerFromRoom(session: ClientSession) {
+  if (partyVoicePeers.delete(session.playerId)) {
+    const partyMsg = JSON.stringify({ type: 'party_voice:peers', data: { peers: Array.from(partyVoicePeers.values()) } });
+    for (const s of clients.values()) {
+      if (s.ws.readyState === WebSocket.OPEN) s.ws.send(partyMsg);
+    }
+  }
   if (!session.roomId) return;
   const room = rooms.get(session.roomId);
   session.roomId = null;
   if (!room) return;
 
+  room.spectators.delete(session.playerId);
   const removedFromVoice = room.voicePeers.delete(session.playerId);
 
   const player = room.players.find((p) => p.id === session.playerId);
@@ -408,6 +425,9 @@ function joinRoomInternal(session: ClientSession, room: InternalRoom): { ok: tru
     session.roomId = room.id;
     room.updatedAt = Date.now();
     return { ok: true };
+  }
+  if (room.locked) {
+    return { ok: false, error: 'This room is locked by an admin.' };
   }
   if (room.status !== 'waiting') {
     return { ok: false, error: 'This match is already in progress.' };
@@ -767,9 +787,17 @@ export function attachGameWebSocketServer(httpServer: HttpServer) {
         room.updatedAt = Date.now();
 
         const winnerSeat = typeof data.winnerSeat === 'number' ? data.winnerSeat : -1;
+        const winnerPlayer = room.players.find((p) => p.seat === winnerSeat);
         for (const p of room.players) {
           upsertLeaderboard(p, room.game, p.seat === winnerSeat);
         }
+        rewardMatchCompletion({
+          game: room.game,
+          roomCode: room.code,
+          winnerId: winnerPlayer?.id || '',
+          winnerName: winnerPlayer?.name || 'Draw',
+          participants: room.players.map((p) => ({ id: p.id, name: p.name })),
+        });
         broadcastRoom(room.id, 'room:state', {
           room: toRoomSummary(room),
           history: room.history,
@@ -943,6 +971,127 @@ export function attachGameWebSocketServer(httpServer: HttpServer) {
         sendToPlayerInRoom(room.id, toId, 'voice:signal', payload);
         return;
       }
+
+      // --- Quick Live Reactions inside rooms ---
+      if (type === 'reaction:send') {
+        if (!session.roomId) return;
+        const emoji = typeof data.emoji === 'string' ? data.emoji.trim().slice(0, 6) : '';
+        if (!ALLOWED_REACTIONS.has(emoji)) return;
+        broadcastRoom(session.roomId, 'reaction:event', {
+          id: `RX-${crypto.randomBytes(2).toString('hex')}`,
+          senderId: session.playerId,
+          senderName: session.playerName,
+          emoji,
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
+      // --- Spectator Mode (watch any live room without taking a seat) ---
+      if (type === 'room:spectate') {
+        applyIdentityPatch(session, data);
+        const roomIdOrCode = typeof data.roomId === 'string' ? data.roomId.trim().toUpperCase() : '';
+        const target =
+          rooms.get(roomIdOrCode) ||
+          Array.from(rooms.values()).find((r) => r.code === roomIdOrCode);
+        if (!target) {
+          sendJson(ws, 'room:error', { message: 'Room not found to spectate.' });
+          return;
+        }
+        if (session.roomId && session.roomId !== target.id) {
+          detachPlayerFromRoom(session);
+        }
+        session.roomId = target.id;
+        target.spectators.add(session.playerId);
+        sendJson(ws, 'room:joined', {
+          room: toRoomSummary(target),
+          history: target.history,
+          chat: target.chat,
+          voicePeers: getVoicePeersList(target),
+          spectating: true,
+        });
+        broadcastRoom(target.id, 'room:state', {
+          room: toRoomSummary(target),
+          history: target.history,
+          chat: target.chat,
+          voicePeers: getVoicePeersList(target),
+        });
+        broadcastLobby();
+        return;
+      }
+
+      // --- Always-Open Party Voice Lobby (separate from game rooms) ---
+      if (type === 'party_voice:join') {
+        if (!chatEnabled) {
+          sendJson(ws, 'room:error', { message: 'Voice lobby is temporarily paused by admin.' });
+          return;
+        }
+        partyVoicePeers.set(session.playerId, {
+          playerId: session.playerId,
+          name: session.playerName,
+          photoUrl: session.photoUrl,
+          muted: Boolean(data.muted),
+          speaking: false,
+          joinedAt: Date.now(),
+        });
+        const peers = Array.from(partyVoicePeers.values());
+        for (const s of clients.values()) {
+          if (s.ws.readyState === WebSocket.OPEN) {
+            sendJson(s.ws, 'party_voice:peers', { peers });
+          }
+        }
+        return;
+      }
+
+      if (type === 'party_voice:leave') {
+        if (partyVoicePeers.delete(session.playerId)) {
+          const peers = Array.from(partyVoicePeers.values());
+          for (const s of clients.values()) {
+            if (s.ws.readyState === WebSocket.OPEN) {
+              sendJson(s.ws, 'party_voice:peers', { peers });
+            }
+          }
+        }
+        return;
+      }
+
+      if (type === 'party_voice:state') {
+        const peer = partyVoicePeers.get(session.playerId);
+        if (!peer) return;
+        if (typeof data.muted === 'boolean') {
+          peer.muted = data.muted;
+          if (peer.muted) peer.speaking = false;
+        }
+        if (typeof data.speaking === 'boolean' && !peer.muted) {
+          peer.speaking = data.speaking;
+        }
+        const peers = Array.from(partyVoicePeers.values());
+        for (const s of clients.values()) {
+          if (s.ws.readyState === WebSocket.OPEN) {
+            sendJson(s.ws, 'party_voice:peers', { peers });
+          }
+        }
+        return;
+      }
+
+      if (type === 'party_voice:signal') {
+        const toId = typeof data.toId === 'string' ? data.toId.trim() : '';
+        const signalType = data.signalType;
+        if (!toId || toId === session.playerId) return;
+        if (signalType !== 'offer' && signalType !== 'answer' && signalType !== 'ice') return;
+        if (!partyVoicePeers.has(session.playerId) || !partyVoicePeers.has(toId)) return;
+        const payload: Record<string, unknown> = { fromId: session.playerId, toId, signalType };
+        if (data.sdp && typeof data.sdp === 'object') payload.sdp = data.sdp;
+        if (data.candidate && typeof data.candidate === 'object') payload.candidate = data.candidate;
+        if (JSON.stringify(payload).length > 32_000) return;
+        for (const s of clients.values()) {
+          if (s.playerId === toId && s.ws.readyState === WebSocket.OPEN) {
+            sendJson(s.ws, 'party_voice:signal', payload);
+            break;
+          }
+        }
+        return;
+      }
     });
 
     ws.on('close', () => {
@@ -1004,12 +1153,16 @@ export function getAdminOverviewSnapshot() {
     snakes: 0,
     connect4: 0,
     tictactoe: 0,
+    reaction: 0,
+    quiz: 0,
   };
+  let activeVoiceUsers = partyVoicePeers.size;
   for (const r of rooms.values()) {
     if (r.status === 'waiting') waitingRooms++;
     else if (r.status === 'playing') playingRooms++;
     else finishedRooms++;
     gameBreakdown[r.game] = (gameBreakdown[r.game] || 0) + 1;
+    activeVoiceUsers += r.voicePeers.size;
   }
   return {
     onlinePlayers: clients.size,
@@ -1021,7 +1174,43 @@ export function getAdminOverviewSnapshot() {
     leaderboardCount: leaderboard.size,
     bannedCount: bannedIds.size,
     disabledGamesCount: disabledGames.size,
+    activeVoiceUsers,
     gameBreakdown,
+  };
+}
+
+export function adminToggleRoomLock(roomId: string, locked: boolean, actor: string): boolean {
+  const room = rooms.get(roomId);
+  if (!room) return false;
+  room.locked = locked;
+  room.updatedAt = Date.now();
+  broadcastRoom(room.id, 'room:state', {
+    room: toRoomSummary(room),
+    history: room.history,
+    chat: room.chat,
+    voicePeers: getVoicePeersList(room),
+  });
+  appendAuditLog(actor, locked ? 'room.lock' : 'room.unlock', `${room.code} (${room.game})`);
+  broadcastLobby();
+  return true;
+}
+
+export function adminBroadcastMaintenanceCountdown(seconds: number, actor: string) {
+  const sec = Math.max(10, Math.min(300, Math.round(seconds || 60)));
+  const msg = `⚠️ Server maintenance in ${sec}s — please finish your current turn.`;
+  announcement = msg;
+  const payload = JSON.stringify({ type: 'room:error', data: { message: msg } });
+  for (const s of clients.values()) {
+    if (s.ws.readyState === WebSocket.OPEN) s.ws.send(payload);
+  }
+  appendAuditLog(actor, 'maintenance.countdown', `${sec}s warning broadcast`);
+  broadcastLobby();
+}
+
+export function getPartyVoiceRoomMeta() {
+  return {
+    id: PARTY_VOICE_ROOM_ID,
+    peers: Array.from(partyVoicePeers.values()),
   };
 }
 

@@ -33,12 +33,14 @@ import {
 } from './server/telegram.ts';
 import { handleTelegramWebhookUpdate } from './server/botHandler.ts';
 import {
+  adminBroadcastMaintenanceCountdown,
   adminCleanFinishedRooms,
   adminForceCloseRoom,
   adminForceStartRoom,
   adminResetLeaderboard,
   adminSendRoomNotice,
   adminSetPlayerBan,
+  adminToggleRoomLock,
   adminUpdateConfig,
   adminUpdatePlayerPoints,
   attachGameWebSocketServer,
@@ -49,7 +51,31 @@ import {
   getAdminRoomsList,
   getLeaderboardSnapshot,
   getLobbySnapshot,
+  getPartyVoiceRoomMeta,
 } from './server/gameRooms.ts';
+import {
+  claimDailyBonus,
+  createClan,
+  createTournament,
+  deleteCustomTrigger,
+  DICE_SKIN_COSTS,
+  getAutoModConfig,
+  getEconomySnapshot,
+  getPlayerMatchHistory,
+  joinClan,
+  joinTournament,
+  leaveClan,
+  listClans,
+  listCustomTriggers,
+  listTournaments,
+  reportTournamentWinner,
+  setCustomTrigger,
+  THEME_COSTS,
+  unlockOrSelectDiceSkin,
+  unlockOrSelectTheme,
+  updateAutoModConfig,
+} from './server/featuresStore.ts';
+import { sendGroupMessage } from './server/telegram.ts';
 import {
   claimInitialAdminKey,
   createAdminSessionToken,
@@ -578,11 +604,13 @@ const adminPointsSchema = z.object({
   points: z.number().finite().min(0).max(100000),
 });
 
+const GAME_ID_ENUM = z.enum(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz']);
+
 const adminConfigSchema = z.object({
-  disabledGames: z.array(z.enum(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe'])).optional(),
+  disabledGames: z.array(GAME_ID_ENUM).optional(),
   toggleGame: z
     .object({
-      game: z.enum(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']),
+      game: GAME_ID_ENUM,
       disabled: z.boolean(),
     })
     .optional(),
@@ -845,6 +873,231 @@ app.post('/api/admin/backup/restore-upload', apiLimiter, requireAnyAdmin, (req: 
     return;
   }
   res.json({ ...result, backup: getBackupDashboardState() });
+});
+
+// --- Economy, Themes, Clans, Rivalry History, Tournaments & Party Voice API ---
+app.get('/api/features/me', apiLimiter, (req, res) => {
+  const playerId = String(req.query.playerId || '').trim();
+  if (!playerId || playerId.length > 48) {
+    res.status(400).json({ ok: false, error: 'playerId required.' });
+    return;
+  }
+  const name = typeof req.query.name === 'string' ? req.query.name.slice(0, 24) : undefined;
+  const username = typeof req.query.username === 'string' ? req.query.username.slice(0, 32) : undefined;
+  res.json({
+    ok: true,
+    economy: getEconomySnapshot(playerId, name, username),
+    themeCosts: THEME_COSTS,
+    diceSkinCosts: DICE_SKIN_COSTS,
+    history: getPlayerMatchHistory(playerId),
+    partyVoice: getPartyVoiceRoomMeta(),
+  });
+});
+
+app.post('/api/features/daily-claim', apiLimiter, (req, res) => {
+  const schema = z.object({ playerId: z.string().min(2).max(48), name: z.string().max(24).optional() });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid player.' });
+    return;
+  }
+  res.json(claimDailyBonus(parsed.data.playerId, parsed.data.name));
+});
+
+app.post('/api/features/theme', apiLimiter, (req, res) => {
+  const schema = z.object({
+    playerId: z.string().min(2).max(48),
+    themeId: z.enum(['royal', 'wood', 'emerald', 'neon']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid theme request.' });
+    return;
+  }
+  res.json(unlockOrSelectTheme(parsed.data.playerId, parsed.data.themeId));
+});
+
+app.post('/api/features/dice-skin', apiLimiter, (req, res) => {
+  const schema = z.object({
+    playerId: z.string().min(2).max(48),
+    skinId: z.enum(['ivory', 'ruby', 'obsidian', 'gold']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid dice skin request.' });
+    return;
+  }
+  res.json(unlockOrSelectDiceSkin(parsed.data.playerId, parsed.data.skinId));
+});
+
+app.get('/api/clans', apiLimiter, (_req, res) => {
+  res.json({ ok: true, clans: listClans() });
+});
+
+app.post('/api/clans/create', apiLimiter, (req, res) => {
+  const schema = z.object({
+    playerId: z.string().min(2).max(48),
+    playerName: z.string().min(2).max(24),
+    name: z.string().min(3).max(22),
+    tag: z.string().min(2).max(5),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Enter squad name (3+ chars) and tag (2–5 chars).' });
+    return;
+  }
+  const result = createClan(parsed.data.playerId, parsed.data.playerName, parsed.data.name, parsed.data.tag);
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, clans: listClans() });
+});
+
+app.post('/api/clans/join', apiLimiter, (req, res) => {
+  const schema = z.object({
+    playerId: z.string().min(2).max(48),
+    playerName: z.string().min(2).max(24),
+    clanId: z.string().min(3).max(24),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid squad join request.' });
+    return;
+  }
+  const result = joinClan(parsed.data.playerId, parsed.data.playerName, parsed.data.clanId);
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, clans: listClans() });
+});
+
+app.post('/api/clans/leave', apiLimiter, (req, res) => {
+  const schema = z.object({ playerId: z.string().min(2).max(48) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid player.' });
+    return;
+  }
+  res.json({ ...leaveClan(parsed.data.playerId), clans: listClans() });
+});
+
+app.get('/api/tournaments', apiLimiter, (_req, res) => {
+  res.json({ ok: true, tournaments: listTournaments() });
+});
+
+app.post('/api/tournaments/create', apiLimiter, (req, res) => {
+  const schema = z.object({
+    title: z.string().min(3).max(32),
+    game: GAME_ID_ENUM,
+    maxPlayers: z.union([z.literal(4), z.literal(8)]),
+    creatorId: z.string().min(2).max(48),
+    creatorName: z.string().min(2).max(24),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Enter tournament title (3+ chars).' });
+    return;
+  }
+  const result = createTournament({
+    title: parsed.data.title,
+    game: parsed.data.game,
+    maxPlayers: parsed.data.maxPlayers,
+    createdBy: parsed.data.creatorName,
+    creatorId: parsed.data.creatorId,
+  });
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, tournaments: listTournaments() });
+});
+
+app.post('/api/tournaments/join', apiLimiter, (req, res) => {
+  const schema = z.object({
+    tournamentId: z.string().min(3).max(24),
+    playerId: z.string().min(2).max(48),
+    playerName: z.string().min(2).max(24),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid join request.' });
+    return;
+  }
+  const result = joinTournament(parsed.data.tournamentId, parsed.data.playerId, parsed.data.playerName);
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json({ ...result, tournaments: listTournaments() });
+});
+
+app.post('/api/tournaments/winner', apiLimiter, requireAnyAdmin, async (req, res) => {
+  const schema = z.object({
+    tournamentId: z.string().min(3).max(24),
+    matchId: z.string().min(2).max(24),
+    winnerId: z.string().min(2).max(48),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid winner payload.' });
+    return;
+  }
+  const result = reportTournamentWinner(parsed.data.tournamentId, parsed.data.matchId, parsed.data.winnerId);
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  if (result.champion && result.tournament) {
+    void sendGroupMessage(
+      `🏆 <b>TOURNAMENT CHAMPION</b>\n<blockquote>🎯 <b>${result.tournament.title}</b> (${result.tournament.game.toUpperCase()})\n👑 Winner: <b>${result.champion.name}</b>\n💰 Prize: +250 Coins · +200 XP</blockquote>`,
+      { parseMode: 'HTML' },
+    );
+  }
+  res.json({ ...result, tournaments: listTournaments() });
+});
+
+// Admin God-Mode extra routes
+app.post('/api/admin/rooms/:roomId/lock', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const locked = Boolean((req.body as { locked?: boolean })?.locked);
+  const ok = adminToggleRoomLock(String(req.params.roomId || ''), locked, req.adminActor || 'Admin');
+  if (!ok) {
+    res.status(404).json({ ok: false, error: 'Room not found.' });
+    return;
+  }
+  res.json({ ok: true, locked });
+});
+
+app.post('/api/admin/maintenance-countdown', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {
+  const seconds = Number((req.body as { seconds?: number })?.seconds || 60);
+  adminBroadcastMaintenanceCountdown(seconds, req.adminActor || 'Admin');
+  res.json({ ok: true, seconds });
+});
+
+app.get('/api/admin/triggers', apiLimiter, requireAnyAdmin, (_req, res) => {
+  res.json({ ok: true, triggers: listCustomTriggers(), autoMod: getAutoModConfig() });
+});
+
+app.post('/api/admin/triggers', apiLimiter, requireAnyAdmin, (req, res) => {
+  const schema = z.object({ keyword: z.string().min(1).max(32), reply: z.string().min(1).max(260) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Keyword and reply required.' });
+    return;
+  }
+  const result = setCustomTrigger(parsed.data.keyword, parsed.data.reply);
+  res.status(result.ok ? 200 : 400).json({ ...result, triggers: listCustomTriggers() });
+});
+
+app.delete('/api/admin/triggers/:keyword', apiLimiter, requireAnyAdmin, (req, res) => {
+  deleteCustomTrigger(String(req.params.keyword || ''));
+  res.json({ ok: true, triggers: listCustomTriggers() });
+});
+
+app.post('/api/admin/automod', apiLimiter, requireAnyAdmin, (req, res) => {
+  const patch = req.body as { enabled?: boolean; blockLinks?: boolean; welcomeNewMembers?: boolean };
+  res.json({ ok: true, autoMod: updateAutoModConfig(patch || {}) });
 });
 
 // Return clean JSON 404 for unknown API endpoints

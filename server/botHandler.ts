@@ -10,6 +10,7 @@ import {
   getPendingSubmissions,
   getUserWalletSummary,
   listAllTasks,
+  listBotUserChatIds,
   recordBotGroupAdded,
   recordBotGroupRemoved,
   registerBotUser,
@@ -22,6 +23,18 @@ import {
   type BotLang,
   type BotUserProfile,
 } from './botEngine.ts';
+import {
+  claimDailyBonus,
+  deleteCustomTrigger,
+  getAutoModConfig,
+  getEconomySnapshot,
+  getPlayerMatchHistory,
+  listCustomTriggers,
+  matchCustomTrigger,
+  recordReferral,
+  setCustomTrigger,
+  updateAutoModConfig,
+} from './featuresStore.ts';
 import {
   answerCallbackQuery,
   editChatMessage,
@@ -314,6 +327,8 @@ const PANEL_GAMES: Array<{ id: GameId; label: string }> = [
   { id: 'snakes', label: 'Snakes' },
   { id: 'connect4', label: 'Connect 4' },
   { id: 'tictactoe', label: 'Tic-Tac-Toe' },
+  { id: 'reaction', label: 'Reaction Duel' },
+  { id: 'quiz', label: 'Quiz Battle' },
 ];
 
 function buildOwnerPanelView(actorId: string): {
@@ -332,7 +347,8 @@ function buildOwnerPanelView(actorId: string): {
     `<blockquote>🔐 <b>${roleBadge} • ᴘʟᴀʏᴀʀᴇɴᴀ</b></blockquote>`,
     `<blockquote>• <b>ᴏɴʟɪɴᴇ:</b> ${g.onlinePlayers}  |  <b>ᴜꜱᴇʀꜱ:</b> ${s.users}  |  <b>ɢʀᴏᴜᴘꜱ:</b> ${s.groups}`,
     `• <b>ʀᴏᴏᴍꜱ:</b> ${g.playingRooms} live · ${g.waitingRooms} wait · ${g.finishedRooms} done`,
-    `• <b>ᴄʜᴀᴛ:</b> ${cfg.chatEnabled ? 'ON' : 'OFF'}  |  <b>ᴍᴀɪɴᴛ:</b> ${cfg.disabledGames.length}/5  |  <b>ʙᴀɴꜱ:</b> ${g.bannedCount}`,
+    `• <b>ᴄʜᴀᴛ:</b> ${cfg.chatEnabled ? 'ON' : 'OFF'}  |  <b>ᴍᴀɪɴᴛ:</b> ${cfg.disabledGames.length}/7  |  <b>ʙᴀɴꜱ:</b> ${g.bannedCount}`,
+    `• <b>ᴀᴜᴛᴏᴍᴏᴅ:</b> ${getAutoModConfig().enabled ? 'ON' : 'OFF'}  |  <b>ᴛʀɪɢɢᴇʀꜱ:</b> ${listCustomTriggers().length}`,
     `• <b>ʙᴀᴄᴋᴜᴘ:</b> ${latest ? escapeTelegramHtml(latest.exportedAt.slice(5, 16).replace('T', ' ')) : 'None'}</blockquote>`,
   ].join('\n');
 
@@ -351,6 +367,11 @@ function buildOwnerPanelView(actorId: string): {
       { text: 'ꜱᴛᴀᴛꜱ', callback_data: 'owner:stats' },
       { text: 'ʙᴀɴɴᴇʀ', callback_data: 'owner:banner' },
       { text: 'ʀᴇꜰʀᴇꜱʜ', callback_data: 'owner:refresh' },
+    ],
+    [
+      { text: 'ᴛʀɪɢɢᴇʀꜱ', callback_data: 'owner:triggers' },
+      { text: 'ʀᴇᴘᴏʀᴛ', callback_data: 'owner:report' },
+      { text: 'ʙ-ᴄᴀꜱᴛ', callback_data: 'owner:bcast' },
     ],
   ];
 
@@ -414,6 +435,11 @@ function buildMainMenuView(userName: string, isOwnerOrAdmin: boolean): {
     [
       { text: 'ᴄᴏɴɴᴇᴄᴛ 4', web_app: { url: makeUrl('connect4') } },
       { text: 'ᴛɪᴄ-ᴛᴀᴄ', web_app: { url: makeUrl('tictactoe') } },
+      { text: 'ʀᴇᴀᴄᴛɪᴏɴ', web_app: { url: makeUrl('reaction') } },
+    ],
+    [
+      { text: 'ǫᴜɪᴢ', web_app: { url: makeUrl('quiz') } },
+      { text: 'ᴅᴀɪʟʏ', callback_data: 'feat:daily' },
       { text: 'ʟᴏʙʙʏ', web_app: { url: makeUrl() } },
     ],
   ];
@@ -467,6 +493,10 @@ function buildGameMiniAppButtons(gameFilter?: string): TelegramInlineButton[][] 
     [
       { text: '🔴 Connect 4', web_app: { url: makeUrl('connect4') } },
       { text: '❌ Tic-Tac-Toe', web_app: { url: makeUrl('tictactoe') } },
+    ],
+    [
+      { text: '⚡ Reaction', web_app: { url: makeUrl('reaction') } },
+      { text: '🧠 Quiz', web_app: { url: makeUrl('quiz') } },
     ],
     [{ text: '🕹 Open Lobby', web_app: { url: makeUrl() } }],
   ];
@@ -817,7 +847,7 @@ async function handleCallbackQuery(
 
     if (data.startsWith('owner:maint:')) {
       const gameId = data.slice('owner:maint:'.length) as GameId;
-      const valid = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+      const valid = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz']);
       if (!valid.has(gameId)) {
         await answerCallbackQuery(queryId, 'Unknown game');
         return;
@@ -891,7 +921,84 @@ async function handleCallbackQuery(
       return;
     }
 
+    if (data === 'owner:triggers') {
+      const list = listCustomTriggers();
+      const am = getAutoModConfig();
+      const lines = [
+        `<blockquote>⚡ <b>ᴛʀɪɢɢᴇʀꜱ &amp; ᴀᴜᴛᴏ-ᴍᴏᴅ</b></blockquote>`,
+        `<blockquote>• Auto-Mod: <b>${am.enabled ? 'ON' : 'OFF'}</b> (<code>/automod on|off</code>)`,
+        `• Add: <code>/addtrigger hi | Hello!</code>`,
+        `• Delete: <code>/deltrigger hi</code>`,
+        list.length > 0
+          ? list.slice(0, 10).map((t) => `• <b>${escapeTelegramHtml(t.keyword)}</b> → ${escapeTelegramHtml(t.reply.slice(0, 40))}`).join('\n')
+          : '• No custom triggers yet.</blockquote>',
+      ];
+      if (list.length > 0) lines[lines.length - 1] += '</blockquote>';
+      await answerCallbackQuery(queryId, 'Triggers');
+      if (messageId) {
+        await editChatMessage(
+          chatId as number,
+          messageId,
+          lines.join('\n'),
+          [[{ text: 'ʙᴀᴄᴋ', callback_data: 'owner:refresh' }]],
+          'HTML',
+        );
+      }
+      return;
+    }
+
+    if (data === 'owner:bcast') {
+      const count = listBotUserChatIds().length;
+      const text = [
+        `<blockquote>📣 <b>ʙʀᴏᴀᴅᴄᴀꜱᴛ</b></blockquote>`,
+        `<blockquote>Reachable users: <b>${count}</b>`,
+        `Usage: <code>/broadcast Your message</code></blockquote>`,
+      ].join('\n');
+      await answerCallbackQuery(queryId, 'Broadcast guide');
+      if (messageId) {
+        await editChatMessage(
+          chatId as number,
+          messageId,
+          text,
+          [[{ text: 'ʙᴀᴄᴋ', callback_data: 'owner:refresh' }]],
+          'HTML',
+        );
+      }
+      return;
+    }
+
+    if (data === 'owner:report') {
+      const s = getBotStats();
+      const g = getAdminOverviewSnapshot();
+      const reportHtml = [
+        `<blockquote>📈 <b>ᴅᴀɪʟʏ ʀᴇᴘᴏʀᴛ • ᴘʟᴀʏᴀʀᴇɴᴀ</b></blockquote>`,
+        `<blockquote>• Online: <b>${g.onlinePlayers}</b> | Registered: <b>${g.registeredPlayers}</b>`,
+        `• Bot Users: <b>${s.users}</b> | Groups: <b>${s.groups}</b>`,
+        `• Active Rooms: <b>${g.playingRooms + g.waitingRooms}</b> | Done: <b>${g.finishedRooms}</b>`,
+        `• Time: ${formatLogTimestamp()}</blockquote>`,
+      ].join('\n');
+      await sendGroupMessage(reportHtml, { parseMode: 'HTML' });
+      await answerCallbackQuery(queryId, 'Report sent to logs group');
+      return;
+    }
+
     await answerCallbackQuery(queryId);
+    return;
+  }
+
+  if (data === 'feat:daily') {
+    const res = claimDailyBonus(`TG-${user.userId}`, user.displayName);
+    await answerCallbackQuery(
+      queryId,
+      res.ok ? `+${res.rewardCoins} coins (Day ${res.streak})` : res.error || 'Already claimed today.',
+    );
+    await sendChatMessage(
+      chatId as number,
+      res.ok
+        ? `🎁 Daily Bonus!\n+${res.rewardCoins} Coins · +${res.rewardXp} XP\nStreak: Day ${res.streak}\nBalance: ${res.economy.coins} coins`
+        : `⏳ ${res.error || 'Already claimed today.'}\nBalance: ${res.economy.coins} coins`,
+      { inlineKeyboard: [[{ text: 'ʟᴏʙʙʏ', web_app: { url: getPublicAppUrl() || 'https://jgcyv.onrender.com' } }]] },
+    );
     return;
   }
 
@@ -1114,6 +1221,25 @@ export async function handleTelegramWebhookUpdate(
   }
 
   if (!normalized.startsWith('/')) {
+    // Lightweight group Auto-Mod & custom triggers (zero DB load)
+    if (chatType === 'group' || chatType === 'supergroup') {
+      const am = getAutoModConfig();
+      const isGroupAdmin = isAdminOrOwnerTelegramUser(String(fromId));
+      if (am.enabled && am.blockLinks && !isGroupAdmin && /(https?:\/\/|t\.me\/|bit\.ly\/)/i.test(rawText)) {
+        if (shouldProcessOnce(`automod_warn:${chatId}:${fromId}`, 30_000)) {
+          await sendChatMessage(
+            chatId as number,
+            `⚠️ ${user.displayName}, links are restricted in this group.`,
+          );
+        }
+        return;
+      }
+      const trigger = matchCustomTrigger(rawText);
+      if (trigger && shouldProcessOnce(`trig:${chatId}:${trigger.keyword}`, 5_000)) {
+        await sendChatMessage(chatId as number, trigger.reply);
+        return;
+      }
+    }
     if (chatType === 'private') {
       await sendChatMessage(
         chatId as number,
@@ -1153,6 +1279,8 @@ export async function handleTelegramWebhookUpdate(
     ['/snakes', { id: 'snakes', label: 'Snakes & Ladders' }],
     ['/connect4', { id: 'connect4', label: 'Connect 4' }],
     ['/tictactoe', { id: 'tictactoe', label: 'Tic-Tac-Toe' }],
+    ['/reaction', { id: 'reaction', label: 'Reaction Duel' }],
+    ['/quiz', { id: 'quiz', label: 'Quiz Battle' }],
   ]);
 
   if (directGameCmds.has(cmd)) {
@@ -1181,21 +1309,27 @@ export async function handleTelegramWebhookUpdate(
   }
 
   if (cmd === '/start' || cmd === '/help' || cmd === '/play' || cmd === '/games') {
+    if (cmd === '/start' && /^ref_\d+$/i.test(args)) {
+      const refRes = recordReferral(`TG-${String(fromId)}`, args, user.displayName);
+      if (refRes.ok) {
+        await sendChatMessage(
+          chatId as number,
+          '🎁 Referral bonus unlocked: +75 Coins!',
+        );
+      }
+    }
     if (isAdminInGroup) {
       await sendGroupMessage(
         [
           '🛡 PlayArena Database & Admin Group Commands:',
-          '/owner — Open interactive Owner Panel (buttons + Mini App)',
-          '/backup — Save & pin live JSON snapshot to this group',
-          '/restore — Restore latest backup (or reply /restore to any .json file)',
-          '/stats — Live PlayArena + Bot + Groups + Backup stats',
-          '/testaura — Preview animated Owner/Admin Aura welcome',
-          '/announce <msg> — Show live banner in app (/announce off to clear)',
-          '/maintenance <game> <on|off> — Toggle ludo/carrom/snakes/connect4/tictactoe',
-          '/ban <id> [reason] — Ban & kick player',
-          '/unban <id> — Unban player',
-          '/closerooms — Clean finished rooms',
-          '/tasks · /pending · /addtask · /approve · /reject · /admins',
+          '/owner — Open interactive Owner Panel',
+          '/backup · /restore · /stats · /report · /testaura',
+          '/announce <msg|off> — Live app banner',
+          '/broadcast <msg> — Send to all bot users',
+          '/maintenance <game> <on|off> — Toggle any game',
+          '/addtrigger word | reply · /deltrigger word · /triggers',
+          '/automod on|off — Group link guard',
+          '/ban <id> · /unban <id> · /closerooms',
         ].join('\n'),
       );
       return;
@@ -1214,6 +1348,81 @@ export async function handleTelegramWebhookUpdate(
         { replyKeyboard: getMenuKeyboard(user.lang) },
       );
     }
+    return;
+  }
+
+  if (cmd === '/daily') {
+    const res = claimDailyBonus(`TG-${user.userId}`, user.displayName);
+    await sendChatMessage(
+      chatId as number,
+      res.ok
+        ? `🎁 Daily Bonus Claimed!\n+${res.rewardCoins} Coins · +${res.rewardXp} XP\nStreak: Day ${res.streak}\nCoins: ${res.economy.coins}`
+        : `⏳ ${res.error || 'Already claimed today.'}\nCoins: ${res.economy.coins}`,
+      { replyKeyboard: getMenuKeyboard(user.lang) },
+    );
+    return;
+  }
+
+  if (cmd === '/referral' || cmd === '/invite') {
+    const eco = getEconomySnapshot(`TG-${user.userId}`, user.displayName);
+    const botUsername = process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') || '';
+    const link = botUsername
+      ? `https://t.me/${botUsername}?start=ref_${user.userId}`
+      : `Send /start ref_${user.userId} to your friend`;
+    await sendChatMessage(
+      chatId as number,
+      [
+        `<blockquote>🤝 <b>ɪɴᴠɪᴛᴇ &amp; ᴇᴀʀɴ</b></blockquote>`,
+        `<blockquote>• Link: <code>${escapeTelegramHtml(link)}</code>`,
+        `• Invites: <b>${eco.referralsCount}</b>`,
+        `• Badge: <b>${escapeTelegramHtml(eco.badge || 'Player')}</b>`,
+        `• Reward: <b>+120 coins</b> per invite</blockquote>`,
+      ].join('\n'),
+      { parseMode: 'HTML' },
+    );
+    return;
+  }
+
+  if (cmd === '/card') {
+    const eco = getEconomySnapshot(`TG-${user.userId}`, user.displayName);
+    const hist = getPlayerMatchHistory(`TG-${user.userId}`);
+    const wins = hist.recent.filter((m) => m.winnerId === `TG-${user.userId}`).length;
+    await sendChatMessage(
+      chatId as number,
+      [
+        `<blockquote>🏆 <b>ᴘʟᴀʏᴇʀ ᴄᴀʀᴅ</b></blockquote>`,
+        `<blockquote>• Name: <b>${escapeTelegramHtml(user.displayName)}</b>`,
+        `• Level: <b>${eco.level}</b> (${eco.xp} XP)`,
+        `• Coins: <b>${eco.coins}</b>  |  Streak: <b>${eco.dailyStreak}d</b>`,
+        `• Recent Wins: <b>${wins}/${hist.recent.length}</b>`,
+        `• Badge: <b>${escapeTelegramHtml(eco.badge || '🎮 Player')}</b></blockquote>`,
+      ].join('\n'),
+      { parseMode: 'HTML' },
+    );
+    return;
+  }
+
+  if (cmd === '/duel' || cmd === '/challenge') {
+    const baseUrl = getPublicAppUrl();
+    const targetGame = args.toLowerCase();
+    const gameId = ['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz'].includes(targetGame)
+      ? targetGame
+      : 'ludo';
+    const label = gameId.toUpperCase();
+    await sendChatMessage(
+      chatId as number,
+      [
+        `<blockquote>⚔️ <b>ɢᴀᴍᴇ ᴄʜᴀʟʟᴇɴɢᴇ</b></blockquote>`,
+        `<blockquote><b>${escapeTelegramHtml(user.displayName)}</b> challenges this group to <b>${label}</b>!</blockquote>`,
+      ].join('\n'),
+      {
+        parseMode: 'HTML',
+        inlineKeyboard:
+          baseUrl && baseUrl.startsWith('https://')
+            ? [[{ text: `⚔️ ᴀᴄᴄᴇᴘᴛ ${label}`, web_app: { url: `${baseUrl}?game=${gameId}` } }]]
+            : undefined,
+      },
+    );
     return;
   }
 
@@ -1367,6 +1576,12 @@ export async function handleTelegramWebhookUpdate(
     '/unban',
     '/closerooms',
     '/testaura',
+    '/broadcast',
+    '/addtrigger',
+    '/deltrigger',
+    '/triggers',
+    '/automod',
+    '/report',
   ]);
 
   if (adminCommands.has(cmd)) {
@@ -1517,13 +1732,94 @@ export async function handleTelegramWebhookUpdate(
       const parts = args.trim().split(/\s+/);
       const game = (parts[0] || '').toLowerCase() as GameId;
       const mode = (parts[1] || '').toLowerCase();
-      const valid = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+      const valid = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz']);
       if (!valid.has(game) || (mode !== 'on' && mode !== 'off')) {
-        await sendGroupMessage('Usage: /maintenance ludo on|off (games: ludo, carrom, snakes, connect4, tictactoe)');
+        await sendGroupMessage('Usage: /maintenance ludo on|off (ludo, carrom, snakes, connect4, tictactoe, reaction, quiz)');
         return;
       }
       adminUpdateConfig({ toggleGame: { game, disabled: mode === 'on' } }, `TG-Admin-${fromId}`);
       await sendGroupMessage(`🛠 ${game.toUpperCase()} is now ${mode === 'on' ? 'UNDER MAINTENANCE' : 'LIVE'}.`);
+      return;
+    }
+
+    if (cmd === '/broadcast') {
+      if (!args) {
+        await sendGroupMessage('Usage: /broadcast Your message here');
+        return;
+      }
+      const chatIds = listBotUserChatIds().slice(0, 120);
+      await sendGroupMessage(`📣 Sending broadcast to ${chatIds.length} user(s)...`);
+      void (async () => {
+        let sent = 0;
+        let failed = 0;
+        for (const cid of chatIds) {
+          const ok = await sendChatMessage(cid, `📢 ${args}`);
+          if (ok) sent++;
+          else failed++;
+          await sleep(80);
+        }
+        await sendGroupMessage(`✅ Broadcast done: ${sent} sent, ${failed} failed.`);
+      })();
+      return;
+    }
+
+    if (cmd === '/addtrigger') {
+      const sep = args.indexOf('|');
+      if (sep === -1) {
+        await sendGroupMessage('Usage: /addtrigger keyword | reply text');
+        return;
+      }
+      const keyword = args.slice(0, sep).trim();
+      const reply = args.slice(sep + 1).trim();
+      const res = setCustomTrigger(keyword, reply);
+      await sendGroupMessage(res.ok ? `✅ Trigger added: "${keyword}"` : `❌ ${res.error}`);
+      return;
+    }
+
+    if (cmd === '/deltrigger') {
+      if (!args) {
+        await sendGroupMessage('Usage: /deltrigger keyword');
+        return;
+      }
+      const ok = deleteCustomTrigger(args);
+      await sendGroupMessage(ok ? `🗑 Deleted trigger: "${args}"` : `Not found: "${args}"`);
+      return;
+    }
+
+    if (cmd === '/triggers') {
+      const list = listCustomTriggers();
+      await sendGroupMessage(
+        list.length > 0
+          ? list.map((t) => `• ${t.keyword} → ${t.reply}`).join('\n')
+          : 'No triggers set. Use /addtrigger word | reply',
+      );
+      return;
+    }
+
+    if (cmd === '/automod') {
+      const mode = args.toLowerCase();
+      if (mode !== 'on' && mode !== 'off') {
+        await sendGroupMessage(`Auto-Mod is ${getAutoModConfig().enabled ? 'ON' : 'OFF'}. Usage: /automod on|off`);
+        return;
+      }
+      const next = updateAutoModConfig({ enabled: mode === 'on' });
+      await sendGroupMessage(`🛡 Auto-Mod is now ${next.enabled ? 'ON' : 'OFF'}.`);
+      return;
+    }
+
+    if (cmd === '/report') {
+      const s = getBotStats();
+      const g = getAdminOverviewSnapshot();
+      await sendGroupMessage(
+        [
+          `<blockquote>📈 <b>ᴅᴀɪʟʏ ʀᴇᴘᴏʀᴛ</b></blockquote>`,
+          `<blockquote>• Online: <b>${g.onlinePlayers}</b> | Registered: <b>${g.registeredPlayers}</b>`,
+          `• Bot Users: <b>${s.users}</b> | Groups: <b>${s.groups}</b>`,
+          `• Rooms: <b>${g.playingRooms}</b> live · <b>${g.waitingRooms}</b> wait · <b>${g.finishedRooms}</b> done`,
+          `• Time: ${formatLogTimestamp()}</blockquote>`,
+        ].join('\n'),
+        { parseMode: 'HTML' },
+      );
       return;
     }
 

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Bot, ChevronDown, ChevronUp, ShieldCheck, Users, Zap } from 'lucide-react';
+import { Bot, ChevronDown, ChevronUp, Gift, Headphones, Shield, ShieldCheck, Trophy, Users, Zap } from 'lucide-react';
 import {
   GAME_CATALOG,
   type GameCatalogItem,
@@ -8,6 +8,7 @@ import {
   type RoomSummary,
 } from '../gameTypes';
 import { PlayerAvatar } from './PlayerAvatar';
+import type { HubSection } from './CommunityArena';
 
 interface GameLobbyProps {
   profile: LocalPlayerProfile;
@@ -19,6 +20,7 @@ interface GameLobbyProps {
   onPlayBot: (game: GameId) => void;
   onPlayLocal: (game: GameId) => void;
   onOpenRooms: () => void;
+  onOpenHub?: (section: HubSection) => void;
 }
 
 export function GameLobby({
@@ -31,6 +33,7 @@ export function GameLobby({
   onPlayBot,
   onPlayLocal,
   onOpenRooms,
+  onOpenHub,
 }: GameLobbyProps) {
   const [expandedRules, setExpandedRules] = useState<GameId | null>(null);
   const waitingCount = openRooms.filter((r) => r.status === 'waiting').length;
@@ -76,7 +79,7 @@ export function GameLobby({
           </div>
 
           <div className="border-t border-white/15 pt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-blue-100 tabular-nums">
-            <span>5 playable games</span>
+            <span>{GAME_CATALOG.length} playable games</span>
             <span aria-hidden="true">·</span>
             <span>{onlineCount} {onlineCount === 1 ? 'player' : 'players'} online</span>
             <span aria-hidden="true">·</span>
@@ -138,6 +141,35 @@ export function GameLobby({
         </div>
       </section>
 
+      {onOpenHub && (
+        <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {[
+            { id: 'rewards' as HubSection, title: 'Daily Bonus', sub: 'Coins, Skins & Card', icon: Gift, tone: 'from-amber-500/15 to-orange-500/5 border-amber-200 text-amber-800' },
+            { id: 'clans' as HubSection, title: 'Squads & Rivals', sub: 'Clans & Match Log', icon: Shield, tone: 'from-emerald-500/15 to-teal-500/5 border-emerald-200 text-emerald-800' },
+            { id: 'tourneys' as HubSection, title: 'Tournaments', sub: '4 & 8 Player Cups', icon: Trophy, tone: 'from-indigo-500/15 to-blue-500/5 border-indigo-200 text-indigo-800' },
+            { id: 'voice' as HubSection, title: 'Voice Lounge', sub: 'Always-Open Party', icon: Headphones, tone: 'from-cyan-500/15 to-sky-500/5 border-cyan-200 text-cyan-800' },
+          ].map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onOpenHub(item.id)}
+                className={`flex items-center gap-3 rounded-2xl border bg-gradient-to-br p-3.5 text-left transition hover:shadow-sm ${item.tone}`}
+              >
+                <div className="rounded-xl bg-white/80 p-2 shadow-xs shrink-0">
+                  <Icon className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-stone-900 truncate">{item.title}</div>
+                  <div className="text-[11px] text-stone-600 truncate">{item.sub}</div>
+                </div>
+              </button>
+            );
+          })}
+        </section>
+      )}
+
       {/* Full Games Grid */}
       <section className="space-y-5">
         <div>
@@ -160,13 +192,28 @@ export function GameLobby({
                 }`}
               >
                 <div className="relative aspect-[4/3] bg-gradient-to-br from-blue-900 to-indigo-950 overflow-hidden">
-                  <img
-                    src={game.coverImage}
-                    alt={`${game.title} tabletop game`}
-                    referrerPolicy="no-referrer"
-                    loading="lazy"
-                    className={`w-full h-full object-cover ${isMaint ? 'grayscale-[40%]' : ''}`}
-                  />
+                  {game.coverImage.startsWith('gradient:') ? (
+                    <div
+                      className={`w-full h-full flex flex-col items-center justify-center p-4 text-white ${
+                        game.coverImage === 'gradient:amber-red'
+                          ? 'bg-gradient-to-br from-amber-500 via-orange-600 to-rose-700'
+                          : 'bg-gradient-to-br from-indigo-600 via-blue-700 to-cyan-600'
+                      } ${isMaint ? 'grayscale-[40%]' : ''}`}
+                    >
+                      <span className="text-5xl mb-2 drop-shadow">
+                        {game.id === 'reaction' ? '⚡' : '🧠'}
+                      </span>
+                      <span className="text-lg font-black tracking-tight">{game.title}</span>
+                    </div>
+                  ) : (
+                    <img
+                      src={game.coverImage}
+                      alt={`${game.title} tabletop game`}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      className={`w-full h-full object-cover ${isMaint ? 'grayscale-[40%]' : ''}`}
+                    />
+                  )}
                   {isMaint && (
                     <div className="absolute inset-0 bg-stone-950/60 flex items-center justify-center p-4">
                       <span className="px-4 py-1.5 rounded-lg bg-amber-400 text-stone-950 text-xs font-bold tracking-wide uppercase">

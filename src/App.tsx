@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Eye,
   Gamepad2,
   ListOrdered,
   Megaphone,
   Radio,
+  Trophy,
   UserCircle2,
   Zap,
 } from 'lucide-react';
@@ -17,6 +19,7 @@ import {
   type RoomActionEvent,
   type RoomChatMessage,
   type RoomPlayer,
+  type RoomReactionEvent,
   type RoomSummary,
   type VoiceParticipant,
   type VoiceSignalEvent,
@@ -44,9 +47,17 @@ import { CarromGame } from './games/CarromGame';
 import { SnakesGame } from './games/SnakesGame';
 import { Connect4Game } from './games/Connect4Game';
 import { TicTacToeGame } from './games/TicTacToeGame';
+import { ReactionDuelGame } from './games/ReactionDuelGame';
+import { QuizBattleGame } from './games/QuizBattleGame';
+import {
+  CommunityArena,
+  type BoardThemeId,
+  type DiceSkinId,
+  type HubSection,
+} from './components/CommunityArena';
 import { AdminPanel } from './components/AdminPanel';
 
-type ViewTab = 'lobby' | 'rooms' | 'leaderboard' | 'profile' | 'admin';
+type ViewTab = 'lobby' | 'rooms' | 'hub' | 'leaderboard' | 'profile' | 'admin';
 
 const PROFILE_KEY = 'playarena_profile_v1';
 
@@ -98,6 +109,7 @@ interface ActiveSession {
   players: RoomPlayer[];
   mySeat: number;
   room: RoomSummary | null;
+  spectating?: boolean;
 }
 
 export default function App() {
@@ -117,6 +129,12 @@ export default function App() {
   const [chatInput, setChatInput] = useState('');
   const [voicePeers, setVoicePeers] = useState<VoiceParticipant[]>([]);
   const [voiceSignal, setVoiceSignal] = useState<VoiceSignalEvent | null>(null);
+  const [partyPeers, setPartyPeers] = useState<VoiceParticipant[]>([]);
+  const [partySignal, setPartySignal] = useState<VoiceSignalEvent | null>(null);
+  const [reactions, setReactions] = useState<RoomReactionEvent[]>([]);
+  const [hubSection, setHubSection] = useState<HubSection>('rewards');
+  const [activeTheme, setActiveTheme] = useState<BoardThemeId>('royal');
+  const [activeDiceSkin, setActiveDiceSkin] = useState<DiceSkinId>('ivory');
   const [rematchKey, setRematchKey] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [dismissedAnnouncement, setDismissedAnnouncement] = useState<string | null>(null);
@@ -155,10 +173,13 @@ export default function App() {
     const paramTab = params.get('tab')?.toLowerCase() || '';
     const paramGame = params.get('game')?.toLowerCase() || '';
     const paramRoom = params.get('room')?.trim().toUpperCase() || '';
-    const validGames = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+    const validGames = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz']);
 
     if (paramTab === 'admin' || paramTab === 'owner') {
       setTab('admin');
+    } else if (paramTab === 'hub' || paramTab === 'clans' || paramTab === 'tourneys' || paramTab === 'voice') {
+      setTab('hub');
+      if (paramTab === 'clans' || paramTab === 'tourneys' || paramTab === 'voice') setHubSection(paramTab);
     } else if (paramRoom) {
       pendingRoomJoinRef.current = paramRoom;
     } else if (validGames.has(paramGame as GameId)) {
@@ -250,7 +271,7 @@ export default function App() {
         },
         onWelcome: (_serverId, snap) => setLobby(snap),
         onLobbyUpdate: (snap) => setLobby(snap),
-        onRoomJoined: ({ room, history, chat: roomChat, voicePeers: vp }) => {
+        onRoomJoined: ({ room, history, chat: roomChat, voicePeers: vp, spectating }) => {
           const me = room.players.find((p) => p.id === profileRef.current.id);
           setActiveSession({
             game: room.game,
@@ -258,6 +279,7 @@ export default function App() {
             players: room.players,
             mySeat: me?.seat ?? 0,
             room,
+            spectating: Boolean(spectating),
           });
           setChat(roomChat);
           setVoicePeers(Array.isArray(vp) ? vp : []);
@@ -297,6 +319,18 @@ export default function App() {
         },
         onVoiceSignal: (signal) => {
           setVoiceSignal({ ...signal });
+        },
+        onReaction: (reaction) => {
+          setReactions((prev) => [...prev.slice(-7), reaction]);
+          window.setTimeout(() => {
+            setReactions((prev) => prev.filter((r) => r.id !== reaction.id));
+          }, 2600);
+        },
+        onPartyVoicePeers: (peers) => {
+          setPartyPeers(peers);
+        },
+        onPartyVoiceSignal: (signal) => {
+          setPartySignal({ ...signal });
         },
         onError: (msg) => showNotice(msg),
       },
@@ -364,6 +398,14 @@ export default function App() {
       return;
     }
     gameSocket.joinRoom(roomIdOrCode, profile.name);
+  };
+
+  const handleSpectateRoom = (roomId: string) => {
+    if (connState !== 'connected') {
+      showNotice('Live server still connecting.');
+      return;
+    }
+    gameSocket.spectateRoom(roomId, profile.name);
   };
 
   const handlePlayLocalOrBot = (game: GameId, mode: 'bot' | 'local') => {
@@ -541,17 +583,90 @@ export default function App() {
       rematchKey,
     };
 
+    const themeFrameClass =
+      activeTheme === 'wood'
+        ? 'rounded-3xl bg-gradient-to-br from-amber-950/90 via-stone-900 to-amber-900/80 p-2 sm:p-3 border border-amber-700/40'
+        : activeTheme === 'emerald'
+          ? 'rounded-3xl bg-gradient-to-br from-emerald-950/90 via-teal-950 to-emerald-900/80 p-2 sm:p-3 border border-emerald-600/40'
+          : activeTheme === 'neon'
+            ? 'rounded-3xl bg-gradient-to-br from-slate-950 via-fuchsia-950/70 to-indigo-950 p-2 sm:p-3 border border-fuchsia-500/40 shadow-[0_0_24px_rgba(192,38,211,0.2)]'
+            : '';
+
     return (
-      <div className="space-y-5">
+      <div className="space-y-4 relative">
+        {/* Live Floating Emoji Reactions */}
+        {reactions.length > 0 && (
+          <div className="pointer-events-none fixed inset-x-0 top-20 z-40 flex flex-col items-center gap-1.5">
+            {reactions.map((r) => (
+              <div
+                key={r.id}
+                className="inline-flex items-center gap-1.5 rounded-full bg-stone-900/90 px-3.5 py-1.5 text-sm font-bold text-white shadow-lg animate-bounce"
+              >
+                <span className="text-lg">{r.emoji}</span>
+                <span className="text-xs text-amber-300">{r.senderName}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {activeSession.spectating && (
+          <div className="flex items-center gap-2 rounded-xl border border-indigo-300 bg-indigo-50 px-4 py-2 text-xs font-bold text-indigo-900">
+            <Eye className="w-4 h-4 shrink-0" />
+            <span>Spectator Mode — Watching live match (actions disabled)</span>
+          </div>
+        )}
+
         {activeSession.mode === 'online' && (
           <RoomVoiceBar voice={voice} peers={voicePeers} myPlayerId={profile.id} />
         )}
 
-        {activeSession.game === 'ludo' && <LudoGame {...commonProps} />}
-        {activeSession.game === 'carrom' && <CarromGame {...commonProps} />}
-        {activeSession.game === 'snakes' && <SnakesGame {...commonProps} />}
-        {activeSession.game === 'connect4' && <Connect4Game {...commonProps} />}
-        {activeSession.game === 'tictactoe' && <TicTacToeGame {...commonProps} />}
+        <div className={`${themeFrameClass} ${activeSession.spectating ? 'pointer-events-none' : ''}`}>
+          {activeSession.game === 'ludo' && <LudoGame {...commonProps} />}
+          {activeSession.game === 'carrom' && <CarromGame {...commonProps} />}
+          {activeSession.game === 'snakes' && <SnakesGame {...commonProps} />}
+          {activeSession.game === 'connect4' && <Connect4Game {...commonProps} />}
+          {activeSession.game === 'tictactoe' && <TicTacToeGame {...commonProps} />}
+          {activeSession.game === 'reaction' && <ReactionDuelGame {...commonProps} />}
+          {activeSession.game === 'quiz' && <QuizBattleGame {...commonProps} />}
+        </div>
+
+        {/* Compact Quick Reactions & Push-to-Talk Bar during Online Matches */}
+        {activeSession.mode === 'online' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-stone-200 bg-white px-3 py-2 shadow-sm">
+            <div className="flex items-center gap-1.5">
+              {['😂', '🔥', '👏', '😎', 'GG'].map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => gameSocket.sendReaction(emoji)}
+                  className="min-w-[36px] h-9 rounded-xl bg-stone-100 hover:bg-amber-100 text-sm font-bold transition active:scale-90 px-2"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onMouseDown={() => {
+                if (!voice.inVoice) void voice.joinVoice();
+                else if (voice.muted) voice.toggleMute();
+              }}
+              onMouseUp={() => {
+                if (voice.inVoice && !voice.muted) voice.toggleMute();
+              }}
+              onTouchStart={() => {
+                if (!voice.inVoice) void voice.joinVoice();
+                else if (voice.muted) voice.toggleMute();
+              }}
+              onTouchEnd={() => {
+                if (voice.inVoice && !voice.muted) voice.toggleMute();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-800 active:bg-emerald-600 select-none"
+            >
+              Hold to Talk
+            </button>
+          </div>
+        )}
 
         {activeSession.mode === 'online' ? (
           <div className="max-w-md">
@@ -596,6 +711,7 @@ export default function App() {
   const navItems: Array<{ id: ViewTab; label: string; icon: typeof Gamepad2 }> = [
     { id: 'lobby', label: 'Lobby', icon: Gamepad2 },
     { id: 'rooms', label: 'Rooms', icon: Radio },
+    { id: 'hub', label: 'Hub', icon: Trophy },
     { id: 'leaderboard', label: 'Ranks', icon: ListOrdered },
     { id: 'profile', label: 'Profile', icon: UserCircle2 },
   ];
@@ -746,6 +862,10 @@ export default function App() {
                 onPlayBot={(g) => handlePlayLocalOrBot(g, 'bot')}
                 onPlayLocal={(g) => handlePlayLocalOrBot(g, 'local')}
                 onOpenRooms={() => setTab('rooms')}
+                onOpenHub={(sec) => {
+                  setHubSection(sec);
+                  setTab('hub');
+                }}
               />
             )}
             {tab === 'rooms' && (
@@ -756,7 +876,22 @@ export default function App() {
                 onRefresh={handleRefreshLobby}
                 onCreateRoom={handleCreateRoom}
                 onJoinRoom={handleJoinRoom}
+                onSpectateRoom={handleSpectateRoom}
                 onQuickMatch={handleQuickMatch}
+              />
+            )}
+            {tab === 'hub' && (
+              <CommunityArena
+                playerId={profile.id}
+                playerName={profile.name}
+                username={profile.username}
+                initialSection={hubSection}
+                activeTheme={activeTheme}
+                activeDiceSkin={activeDiceSkin}
+                onThemeChange={setActiveTheme}
+                onDiceSkinChange={setActiveDiceSkin}
+                partyPeers={partyPeers}
+                partySignal={partySignal}
               />
             )}
             {tab === 'leaderboard' && (
@@ -778,7 +913,7 @@ export default function App() {
       </main>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-stone-200 grid grid-cols-4 h-14">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-stone-200 grid grid-cols-5 h-14">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = !activeSession && tab === item.id;

@@ -3,6 +3,8 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
+  Lock,
   Pause,
   Play,
   RefreshCw,
@@ -29,6 +31,7 @@ interface RoomsViewProps {
   onRefresh: () => void;
   onCreateRoom: (game: GameId, maxPlayers: number, isPrivate: boolean) => void;
   onJoinRoom: (roomIdOrCode: string) => void;
+  onSpectateRoom?: (roomId: string) => void;
   onQuickMatch: (game: GameId) => void;
 }
 
@@ -39,6 +42,7 @@ export function RoomsView({
   onRefresh,
   onCreateRoom,
   onJoinRoom,
+  onSpectateRoom,
   onQuickMatch,
 }: RoomsViewProps) {
   const [game, setGame] = useState<GameId>('ludo');
@@ -172,7 +176,7 @@ export function RoomsView({
 
         {/* Interactive filter bar */}
         <div className="px-5 py-3 border-b border-stone-100 flex items-center gap-1 overflow-x-auto">
-          {(['all', 'ludo', 'carrom', 'snakes', 'connect4', 'tictactoe'] as const).map((key) => (
+          {(['all', 'ludo', 'carrom', 'snakes', 'connect4', 'tictactoe', 'reaction', 'quiz'] as const).map((key) => (
             <button
               key={key}
               type="button"
@@ -201,20 +205,37 @@ export function RoomsView({
                   <div className="text-sm font-semibold text-stone-900 flex items-center gap-2">
                     <span>{meta.title}</span>
                     <span className="font-mono text-xs text-stone-500">#{room.code}</span>
+                    {room.locked && (
+                      <span className="inline-flex items-center gap-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                        <Lock className="w-2.5 h-2.5" /> Locked
+                      </span>
+                    )}
                   </div>
                   <div className="text-xs text-stone-500 mt-0.5 tabular-nums">
                     Host: {room.hostName} · {room.players.length}/{room.maxPlayers} players ·{' '}
                     {room.status === 'waiting' ? 'Waiting' : room.status === 'playing' ? 'In Progress' : 'Finished'}
+                    {(room.spectatorCount || 0) > 0 ? ` · ${room.spectatorCount} watching` : ''}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={room.status !== 'waiting' || full}
-                  onClick={() => onJoinRoom(room.id)}
-                  className="min-h-[38px] px-4 py-1.5 text-xs font-semibold rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 disabled:opacity-40 whitespace-nowrap"
-                >
-                  {room.status === 'waiting' && !full ? 'Join Table' : full ? 'Full' : 'In Play'}
-                </button>
+                <div className="flex items-center gap-2">
+                  {room.status === 'playing' && onSpectateRoom && (
+                    <button
+                      type="button"
+                      onClick={() => onSpectateRoom(room.id)}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 whitespace-nowrap"
+                    >
+                      <Eye className="w-3.5 h-3.5" /> Spectate
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={room.status !== 'waiting' || full || Boolean(room.locked)}
+                    onClick={() => onJoinRoom(room.id)}
+                    className="min-h-[38px] px-4 py-1.5 text-xs font-semibold rounded-lg bg-emerald-900 text-white hover:bg-emerald-800 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {room.locked ? 'Locked' : room.status === 'waiting' && !full ? 'Join Table' : full ? 'Full' : 'In Play'}
+                  </button>
+                </div>
               </div>
             );
           })}

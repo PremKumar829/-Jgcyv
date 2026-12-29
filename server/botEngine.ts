@@ -273,6 +273,18 @@ export function getBotGroupsCount(): number {
   return botGroups.size;
 }
 
+export function listBotUserChatIds(): string[] {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const u of users.values()) {
+    if (u.chatId && /^\d+$/.test(u.chatId) && !seen.has(u.chatId)) {
+      seen.add(u.chatId);
+      ids.push(u.chatId);
+    }
+  }
+  return ids;
+}
+
 export function toggleUserLang(userId: string): BotLang {
   const u = users.get(userId);
   if (!u) return 'hi';

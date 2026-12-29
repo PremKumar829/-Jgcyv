@@ -3,6 +3,7 @@ import type {
   LobbySnapshot,
   RoomActionEvent,
   RoomChatMessage,
+  RoomReactionEvent,
   RoomSummary,
   VoiceParticipant,
   VoiceSignalEvent,
@@ -15,6 +16,7 @@ export interface RoomJoinedPayload {
   history: RoomActionEvent[];
   chat: RoomChatMessage[];
   voicePeers?: VoiceParticipant[];
+  spectating?: boolean;
 }
 
 export interface GameSocketHandlers {
@@ -26,8 +28,11 @@ export interface GameSocketHandlers {
   onRoomRematch?: (room: RoomSummary) => void;
   onGameEvent?: (event: RoomActionEvent) => void;
   onChatMessage?: (message: RoomChatMessage) => void;
+  onReaction?: (reaction: RoomReactionEvent) => void;
   onVoicePeers?: (peers: VoiceParticipant[]) => void;
   onVoiceSignal?: (signal: VoiceSignalEvent) => void;
+  onPartyVoicePeers?: (peers: VoiceParticipant[]) => void;
+  onPartyVoiceSignal?: (signal: VoiceSignalEvent) => void;
   onError?: (message: string) => void;
 }
 
@@ -140,6 +145,17 @@ class GameSocketClient {
             case 'voice:signal':
               this.handlers.onVoiceSignal?.(parsed.data as VoiceSignalEvent);
               break;
+            case 'reaction:event':
+              this.handlers.onReaction?.(parsed.data as RoomReactionEvent);
+              break;
+            case 'party_voice:peers': {
+              const pvp = parsed.data as { peers?: VoiceParticipant[] };
+              this.handlers.onPartyVoicePeers?.(Array.isArray(pvp.peers) ? pvp.peers : []);
+              break;
+            }
+            case 'party_voice:signal':
+              this.handlers.onPartyVoiceSignal?.(parsed.data as VoiceSignalEvent);
+              break;
             case 'room:error': {
               const e = parsed.data as { message: string };
               this.handlers.onError?.(e.message || 'Room error.');
@@ -247,6 +263,34 @@ class GameSocketClient {
     payload: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit },
   ) {
     this.send('voice:signal', { toId, signalType, ...payload });
+  }
+
+  sendReaction(emoji: string) {
+    this.send('reaction:send', { emoji });
+  }
+
+  spectateRoom(roomId: string, playerName: string) {
+    this.send('room:spectate', { roomId, playerName });
+  }
+
+  joinPartyVoice(muted = false) {
+    this.send('party_voice:join', { muted });
+  }
+
+  leavePartyVoice() {
+    this.send('party_voice:leave');
+  }
+
+  updatePartyVoiceState(state: { muted?: boolean; speaking?: boolean }) {
+    this.send('party_voice:state', state);
+  }
+
+  sendPartyVoiceSignal(
+    toId: string,
+    signalType: 'offer' | 'answer' | 'ice',
+    payload: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit },
+  ) {
+    this.send('party_voice:signal', { toId, signalType, ...payload });
   }
 
   disconnect() {

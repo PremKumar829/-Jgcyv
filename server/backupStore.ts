@@ -15,6 +15,12 @@ import {
   getTelegramBackupGroupId,
   sendBackupDocumentToGroup,
 } from './telegram.ts';
+import {
+  exportFeaturesStateSnapshot,
+  registerFeaturesDirtyHook,
+  restoreFeaturesStateSnapshot,
+  type FeaturesStateSnapshot,
+} from './featuresStore.ts';
 
 export interface PlayArenaBackupCounts {
   players: number;
@@ -27,16 +33,22 @@ export interface PlayArenaBackupCounts {
   botSubmissions: number;
   botLedger: number;
   botWithdrawals: number;
+  economies?: number;
+  clans?: number;
+  tournaments?: number;
+  matchHistory?: number;
+  triggers?: number;
 }
 
 export interface PlayArenaBackupSnapshot {
-  version: '2.0';
+  version: '2.0' | '2.1';
   app: 'PlayArena';
   exportedAt: string;
   exportedBy: string;
   counts: PlayArenaBackupCounts;
   playArena: GameStateSnapshot;
   botState: BotStateSnapshot;
+  featuresState?: FeaturesStateSnapshot;
 }
 
 export interface BackupHistoryEntry {
@@ -62,7 +74,11 @@ let autoBackupLastRunAt: string | null = null;
 let autoBackupNextRunAt: string | null = null;
 let lastRestoreMeta: { restoredAt: string; actor: string; source: string; counts: Partial<PlayArenaBackupCounts> } | null = null;
 
-function computeCounts(playArena: GameStateSnapshot, botState: BotStateSnapshot): PlayArenaBackupCounts {
+function computeCounts(
+  playArena: GameStateSnapshot,
+  botState: BotStateSnapshot,
+  featuresState: FeaturesStateSnapshot,
+): PlayArenaBackupCounts {
   return {
     players: playArena.players.length,
     leaderboard: playArena.leaderboard.length,
@@ -74,20 +90,27 @@ function computeCounts(playArena: GameStateSnapshot, botState: BotStateSnapshot)
     botSubmissions: botState.submissions.length,
     botLedger: botState.ledger.length,
     botWithdrawals: botState.withdrawals.length,
+    economies: featuresState.economies.length,
+    clans: featuresState.clans.length,
+    tournaments: featuresState.tournaments.length,
+    matchHistory: featuresState.matchHistory.length,
+    triggers: featuresState.triggers.length,
   };
 }
 
 export function buildUnifiedBackupSnapshot(exportedBy: string): PlayArenaBackupSnapshot {
   const playArena = exportGameStateSnapshot();
   const botState = exportBotStateSnapshot();
+  const featuresState = exportFeaturesStateSnapshot();
   return {
-    version: '2.0',
+    version: '2.1',
     app: 'PlayArena',
     exportedAt: new Date().toISOString(),
     exportedBy: exportedBy.slice(0, 80),
-    counts: computeCounts(playArena, botState),
+    counts: computeCounts(playArena, botState, featuresState),
     playArena,
     botState,
+    featuresState,
   };
 }
 
@@ -207,6 +230,16 @@ export function restoreFromJsonObject(
     restoredCounts.botSubmissions = b.submissions;
     restoredCounts.botLedger = b.ledger;
     restoredCounts.botWithdrawals = b.withdrawals;
+    recognized = true;
+  }
+
+  if (obj.featuresState && typeof obj.featuresState === 'object') {
+    const f = restoreFeaturesStateSnapshot(obj.featuresState as Partial<FeaturesStateSnapshot>);
+    restoredCounts.economies = f.economies;
+    restoredCounts.clans = f.clans;
+    restoredCounts.tournaments = f.tournaments;
+    restoredCounts.matchHistory = f.matchHistory;
+    restoredCounts.triggers = f.triggers;
     recognized = true;
   }
 
@@ -354,3 +387,15 @@ export function getBackupDashboardState() {
     latestCounts: buildUnifiedBackupSnapshot('preview').counts,
   };
 }
+
+// Debounced cloud sync to Telegram DB Group (keeps Render RAM/CPU light, zero spam!)
+let dirtySyncTimer: NodeJS.Timeout | null = null;
+registerFeaturesDirtyHook(() => {
+  if (!getTelegramBackupGroupId() || dirtySyncTimer) return;
+  dirtySyncTimer = setTimeout(() => {
+    dirtySyncTimer = null;
+    runTelegramBackupNow('Auto-CloudSync', { pin: false, source: 'auto' }).catch(() => {});
+  }, 3 * 60 * 1000);
+  dirtySyncTimer.unref();
+});
+

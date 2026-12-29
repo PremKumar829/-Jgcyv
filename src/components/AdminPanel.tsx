@@ -8,6 +8,7 @@ import {
   Download,
   Gamepad2,
   KeyRound,
+  Lock,
   LogOut,
   Megaphone,
   MessageSquareOff,
@@ -17,12 +18,15 @@ import {
   ScrollText,
   Search,
   Send,
+  Shield,
   ShieldCheck,
   Trash2,
+  Unlock,
   Upload,
   Users,
   Wrench,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { GAME_CATALOG, type GameId, type RoomSummary } from '../gameTypes';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -85,6 +89,7 @@ interface AdminDashboardData {
     leaderboardCount: number;
     bannedCount: number;
     disabledGamesCount: number;
+    activeVoiceUsers?: number;
     gameBreakdown: Record<string, number>;
   };
   rooms: RoomSummary[];
@@ -179,6 +184,13 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
   const [announcementDraft, setAnnouncementDraft] = useState('');
   const [confirmResetLb, setConfirmResetLb] = useState(false);
 
+  // Bot Triggers & Auto-Mod controls
+  const [triggers, setTriggers] = useState<Array<{ keyword: string; reply: string }>>([]);
+  const [trigKeyword, setTrigKeyword] = useState('');
+  const [trigReply, setTrigReply] = useState('');
+  const [autoModEnabled, setAutoModEnabled] = useState(false);
+  const [autoModBlockLinks, setAutoModBlockLinks] = useState(true);
+
   // Restore controls
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingUpload, setPendingUpload] = useState<{
@@ -236,6 +248,15 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
         const json = (await res.json()) as AdminDashboardData;
         setData(json);
         setAnnouncementDraft(json.config.announcement || '');
+        const trRes = await fetch('/api/admin/triggers', { headers: { 'x-admin-token': tok } });
+        if (trRes.ok) {
+          const trJson = await trRes.json();
+          if (Array.isArray(trJson.triggers)) setTriggers(trJson.triggers);
+          if (trJson.autoMod) {
+            setAutoModEnabled(Boolean(trJson.autoMod.enabled));
+            setAutoModBlockLinks(trJson.autoMod.blockLinks !== false);
+          }
+        }
       } catch {
         showToast('err', 'Network error while loading dashboard.');
       } finally {
@@ -738,9 +759,10 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
       {/* OVERVIEW */}
       {subTab === 'overview' && ov && (
         <div className="space-y-6">
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
             {[
               { label: 'Online Now', value: ov.onlinePlayers, accent: 'text-blue-700' },
+              { label: 'In Voice', value: ov.activeVoiceUsers ?? 0, accent: 'text-emerald-700' },
               { label: 'Active Rooms', value: ov.totalRooms, accent: 'text-stone-900' },
               { label: 'Registered', value: ov.registeredPlayers, accent: 'text-stone-900' },
               { label: 'Banned', value: ov.bannedCount, accent: ov.bannedCount > 0 ? 'text-red-700' : 'text-stone-900' },
@@ -881,6 +903,25 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
                         Start w/ Bot
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        runPost(
+                          `lock-${room.id}`,
+                          `/api/admin/rooms/${room.id}/lock`,
+                          { locked: !room.locked },
+                          room.locked ? `Unlocked room ${room.code}.` : `Locked room ${room.code}.`,
+                        )
+                      }
+                      className={`min-h-[36px] inline-flex items-center gap-1 px-3 text-xs font-semibold rounded-lg border ${
+                        room.locked
+                          ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                          : 'border-stone-300 bg-white text-stone-800 hover:bg-stone-50'
+                      }`}
+                    >
+                      {room.locked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                      {room.locked ? 'Unlock' : 'Lock'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -1143,6 +1184,28 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
 
               <div className="border-t border-stone-100 pt-4 flex items-center justify-between gap-3">
                 <div>
+                  <div className="text-sm font-bold text-stone-900">60s Maintenance Warning</div>
+                  <div className="text-xs text-stone-500">Broadcasts a live countdown banner before restart.</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runPost(
+                      'maint-cd',
+                      '/api/admin/maintenance-countdown',
+                      { seconds: 60 },
+                      '60s maintenance countdown broadcast!',
+                    )
+                  }
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-4 rounded-xl text-xs font-bold border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  Send 60s Warning
+                </button>
+              </div>
+
+              <div className="border-t border-stone-100 pt-4 flex items-center justify-between gap-3">
+                <div>
                   <div className="text-sm font-bold text-stone-900">Reset Leaderboard</div>
                   <div className="text-xs text-stone-500">Clears all points, wins &amp; rankings.</div>
                 </div>
@@ -1154,6 +1217,105 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
                   Reset All
                 </button>
               </div>
+            </div>
+
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-emerald-700" />
+                  <div>
+                    <div className="text-sm font-bold text-stone-900">Group Auto-Mod &amp; Triggers</div>
+                    <div className="text-xs text-stone-500">Synced inside Telegram DB Group backup snapshots.</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const next = !autoModEnabled;
+                    setAutoModEnabled(next);
+                    await runPost(
+                      'automod',
+                      '/api/admin/automod',
+                      { enabled: next, blockLinks: autoModBlockLinks },
+                      `Auto-Mod turned ${next ? 'ON' : 'OFF'}.`,
+                    );
+                  }}
+                  className={`min-h-[36px] px-3.5 rounded-xl text-xs font-bold border ${
+                    autoModEnabled
+                      ? 'bg-emerald-700 text-white border-emerald-700'
+                      : 'bg-stone-100 text-stone-800 border-stone-300'
+                  }`}
+                >
+                  {autoModEnabled ? 'Auto-Mod: ON' : 'Auto-Mod: OFF'}
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  value={trigKeyword}
+                  onChange={(e) => setTrigKeyword(e.target.value)}
+                  placeholder="Keyword (e.g. rules)"
+                  className="sm:w-36 px-3 py-2 rounded-xl border border-stone-300 text-xs"
+                />
+                <input
+                  value={trigReply}
+                  onChange={(e) => setTrigReply(e.target.value)}
+                  placeholder="Auto-reply message"
+                  className="flex-1 px-3 py-2 rounded-xl border border-stone-300 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!trigKeyword.trim() || !trigReply.trim()) return;
+                    const res = await fetch('/api/admin/triggers', {
+                      method: 'POST',
+                      headers: authHeaders(token),
+                      body: JSON.stringify({ keyword: trigKeyword.trim(), reply: trigReply.trim() }),
+                    });
+                    const json = await res.json();
+                    if (res.ok && Array.isArray(json.triggers)) {
+                      setTriggers(json.triggers);
+                      setTrigKeyword('');
+                      setTrigReply('');
+                      showToast('ok', 'Trigger saved!');
+                    } else {
+                      showToast('err', json.error || 'Could not save trigger.');
+                    }
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-stone-900 text-white text-xs font-bold hover:bg-stone-800"
+                >
+                  Add
+                </button>
+              </div>
+
+              {triggers.length > 0 && (
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {triggers.map((tr) => (
+                    <div key={tr.keyword} className="flex items-center justify-between gap-2 bg-stone-50 rounded-lg px-3 py-1.5 text-xs">
+                      <span className="truncate">
+                        <strong className="text-stone-900">{tr.keyword}</strong> → {tr.reply}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await fetch(`/api/admin/triggers/${encodeURIComponent(tr.keyword)}`, {
+                            method: 'DELETE',
+                            headers: { 'x-admin-token': token || '' },
+                          });
+                          const json = await res.json();
+                          if (res.ok && Array.isArray(json.triggers)) {
+                            setTriggers(json.triggers);
+                            showToast('ok', `Deleted trigger "${tr.keyword}".`);
+                          }
+                        }}
+                        className="text-red-600 font-bold hover:underline shrink-0"
+                      >
+                        Del
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
