@@ -145,11 +145,14 @@ export default function App() {
     initTelegramMiniAppUI();
 
     const params = new URLSearchParams(window.location.search);
+    const paramTab = params.get('tab')?.toLowerCase() || '';
     const paramGame = params.get('game')?.toLowerCase() || '';
     const paramRoom = params.get('room')?.trim().toUpperCase() || '';
     const validGames = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
 
-    if (paramRoom) {
+    if (paramTab === 'admin' || paramTab === 'owner') {
+      setTab('admin');
+    } else if (paramRoom) {
       pendingRoomJoinRef.current = paramRoom;
     } else if (validGames.has(paramGame as GameId)) {
       const targetGame = paramGame as GameId;

@@ -38,13 +38,14 @@ export function getEnvAdminKey(): string {
 }
 
 export function getTelegramAdminIdSet(): Set<string> {
-  const raw = process.env.TELEGRAM_ADMIN_IDS?.trim() || '';
-  return new Set(
-    raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => /^\d+$/.test(s)),
-  );
+  const adminRaw = process.env.TELEGRAM_ADMIN_IDS?.trim() || '';
+  const ownerRaw = process.env.TELEGRAM_OWNER_ID?.trim() || '';
+  const ids = new Set<string>();
+  for (const part of `${adminRaw},${ownerRaw}`.split(',')) {
+    const cleaned = part.trim();
+    if (/^\d+$/.test(cleaned)) ids.add(cleaned);
+  }
+  return ids;
 }
 
 export function isTelegramAdminUser(telegramUserId: string): boolean {

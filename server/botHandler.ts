@@ -37,6 +37,7 @@ import {
   type TelegramInlineButton,
 } from './telegram.ts';
 import {
+  getLatestBackupMeta,
   recordIncomingGroupBackupFile,
   restoreFromTelegramFileId,
   runTelegramBackupNow,
@@ -45,6 +46,7 @@ import {
   adminCleanFinishedRooms,
   adminSetPlayerBan,
   adminUpdateConfig,
+  getAdminConfigSnapshot,
   getAdminOverviewSnapshot,
 } from './gameRooms.ts';
 import type { GameId } from '../src/gameTypes.ts';
@@ -304,6 +306,87 @@ async function handleChatMemberJoin(update: Record<string, unknown>): Promise<vo
     const chatTitle = typeof chat.title === 'string' ? chat.title : `Group ${chatId}`;
     await sendAnimatedAuraWelcome(chatId, chatTitle, userObj);
   }
+}
+
+const PANEL_GAMES: Array<{ id: GameId; label: string }> = [
+  { id: 'ludo', label: 'Ludo' },
+  { id: 'carrom', label: 'Carrom' },
+  { id: 'snakes', label: 'Snakes' },
+  { id: 'connect4', label: 'Connect 4' },
+  { id: 'tictactoe', label: 'Tic-Tac-Toe' },
+];
+
+function buildOwnerPanelView(actorId: string): {
+  text: string;
+  buttons: TelegramInlineButton[][];
+} {
+  const s = getBotStats();
+  const g = getAdminOverviewSnapshot();
+  const cfg = getAdminConfigSnapshot();
+  const latest = getLatestBackupMeta();
+  const isOwner = isOwnerTelegramUser(actorId);
+  const baseUrl = getPublicAppUrl();
+  const roleBadge = isOwner ? '👑 OWNER PANEL' : '🛡 ADMIN PANEL';
+
+  const text = [
+    `<b>${roleBadge} • PLAYARENA</b>`,
+    `<blockquote>👥 <b>Online:</b> ${g.onlinePlayers} | <b>Registered:</b> ${g.registeredPlayers}`,
+    `🎮 <b>Rooms:</b> ${g.playingRooms} playing · ${g.waitingRooms} waiting · ${g.finishedRooms} done`,
+    `🤖 <b>Bot Users:</b> ${s.users} | <b>Groups:</b> ${s.groups}`,
+    `🚫 <b>Banned:</b> ${g.bannedCount} | 🛠 <b>Maintenance:</b> ${cfg.disabledGames.length}/5`,
+    `💬 <b>Room Chat:</b> ${cfg.chatEnabled ? 'ON' : 'PAUSED'}`,
+    `📢 <b>Banner:</b> ${cfg.announcement ? escapeTelegramHtml(cfg.announcement.slice(0, 60)) : 'None'}`,
+    `💾 <b>Latest Backup:</b> ${latest ? escapeTelegramHtml(latest.exportedAt.slice(0, 19).replace('T', ' ')) : 'None yet'}`,
+    `📅 <b>Time:</b> ${formatLogTimestamp()}</blockquote>`,
+    `<i>Commands: /announce · /ban · /unban · /maintenance · /backup · /restore</i>`,
+  ].join('\n');
+
+  const buttons: TelegramInlineButton[][] = [
+    [
+      { text: '💾 Backup & Pin', callback_data: 'owner:backup' },
+      { text: '🔄 Restore Latest', callback_data: 'owner:restore' },
+    ],
+    [
+      { text: '🛠 Games Maintenance', callback_data: 'owner:games' },
+      { text: cfg.chatEnabled ? '💬 Pause Chat' : '💬 Enable Chat', callback_data: 'owner:toggle_chat' },
+    ],
+    [
+      { text: '🧹 Clean Rooms', callback_data: 'owner:clean' },
+      { text: '👑 Test Aura', callback_data: 'owner:aura' },
+    ],
+    [{ text: '🔄 Refresh Stats', callback_data: 'owner:refresh' }],
+  ];
+
+  if (baseUrl && baseUrl.startsWith('https://')) {
+    buttons.push([
+      { text: '🌐 Open Full Admin Panel (Mini App)', web_app: { url: `${baseUrl}?tab=admin` } },
+    ]);
+  }
+
+  return { text, buttons };
+}
+
+function buildOwnerGamesView(): {
+  text: string;
+  buttons: TelegramInlineButton[][];
+} {
+  const cfg = getAdminConfigSnapshot();
+  const lines = [
+    `<b>🛠 ɢᴀᴍᴇꜱ ᴍᴀɪɴᴛᴇɴᴀɴᴄᴇ ᴄᴏɴᴛʀᴏʟ</b>`,
+    `<blockquote>Tap any game below to toggle between <b>LIVE</b> and <b>MAINTENANCE</b> immediately.</blockquote>`,
+  ];
+  const rows: TelegramInlineButton[][] = [];
+  for (const g of PANEL_GAMES) {
+    const isMaint = cfg.disabledGames.includes(g.id);
+    rows.push([
+      {
+        text: `${isMaint ? '🟡 MAINTENANCE' : '🟢 LIVE'} — ${g.label}`,
+        callback_data: `owner:maint:${g.id}`,
+      },
+    ]);
+  }
+  rows.push([{ text: '⬅️ Back to Owner Panel', callback_data: 'owner:refresh' }]);
+  return { text: lines.join('\n'), buttons: rows };
 }
 
 function getMenuKeyboard(_lang: BotLang): string[][] {
@@ -593,6 +676,121 @@ async function handleCallbackQuery(
     return;
   }
 
+  if (data.startsWith('owner:')) {
+    const uidStr = String(fromId);
+    if (!isAdminOrOwnerTelegramUser(uidStr)) {
+      await answerCallbackQuery(queryId, 'Owner / Admin access required.');
+      return;
+    }
+    const actorLabel = typeof from.username === 'string' && from.username
+      ? `@${from.username}`
+      : `TG-${uidStr}`;
+    const chatTitle = typeof chat.title === 'string' ? chat.title : `Chat ${String(chatId)}`;
+
+    if (data === 'owner:refresh') {
+      const view = buildOwnerPanelView(uidStr);
+      await answerCallbackQuery(queryId, 'Panel refreshed');
+      if (messageId) {
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data === 'owner:games') {
+      const view = buildOwnerGamesView();
+      await answerCallbackQuery(queryId, 'Games maintenance menu');
+      if (messageId) {
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data.startsWith('owner:maint:')) {
+      const gameId = data.slice('owner:maint:'.length) as GameId;
+      const valid = new Set<GameId>(['ludo', 'carrom', 'snakes', 'connect4', 'tictactoe']);
+      if (!valid.has(gameId)) {
+        await answerCallbackQuery(queryId, 'Unknown game');
+        return;
+      }
+      const cfg = getAdminConfigSnapshot();
+      const nextDisabled = !cfg.disabledGames.includes(gameId);
+      adminUpdateConfig({ toggleGame: { game: gameId, disabled: nextDisabled } }, actorLabel);
+      await answerCallbackQuery(queryId, `${gameId.toUpperCase()}: ${nextDisabled ? 'Maintenance' : 'LIVE'}`);
+      const view = buildOwnerGamesView();
+      if (messageId) {
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data === 'owner:toggle_chat') {
+      const cfg = getAdminConfigSnapshot();
+      adminUpdateConfig({ chatEnabled: !cfg.chatEnabled }, actorLabel);
+      await answerCallbackQuery(queryId, `Room chat ${!cfg.chatEnabled ? 'ENABLED' : 'PAUSED'}`);
+      const view = buildOwnerPanelView(uidStr);
+      if (messageId) {
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data === 'owner:clean') {
+      const removed = adminCleanFinishedRooms(actorLabel);
+      await answerCallbackQuery(queryId, `Cleaned ${removed} finished rooms`);
+      const view = buildOwnerPanelView(uidStr);
+      if (messageId) {
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data === 'owner:backup') {
+      await answerCallbackQuery(queryId, 'Sending backup to database group...');
+      const res = await runTelegramBackupNow(actorLabel, { pin: true, source: 'telegram_cmd' });
+      if (!res.ok || !res.entry) {
+        await sendChatMessage(chatId as number, `❌ Backup failed: ${res.error || 'Unknown error'}`);
+      } else {
+        await sendChatMessage(
+          chatId as number,
+          `✅ Backup saved & pinned!\nFile: ${res.entry.filename}\nSize: ${Math.max(1, Math.round((res.entry.sizeBytes || 0) / 1024))} KB`,
+        );
+      }
+      if (messageId) {
+        const view = buildOwnerPanelView(uidStr);
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data === 'owner:restore') {
+      await answerCallbackQuery(queryId, 'Restoring latest backup...');
+      const res = await restoreFromTelegramFileId(undefined, actorLabel);
+      if (!res.ok) {
+        await sendChatMessage(chatId as number, `❌ Restore failed: ${res.error}`);
+      } else {
+        const rc = res.restoredCounts;
+        await sendChatMessage(
+          chatId as number,
+          `✅ Crash Recovery Complete!\nSource: ${res.filename}\nPlayers: ${rc.players ?? 0} | Ranks: ${rc.leaderboard ?? 0} | Bot Users: ${rc.botUsers ?? 0}`,
+        );
+      }
+      if (messageId) {
+        const view = buildOwnerPanelView(uidStr);
+        await editChatMessage(chatId as number, messageId, view.text, view.buttons, 'HTML');
+      }
+      return;
+    }
+
+    if (data === 'owner:aura') {
+      await answerCallbackQuery(queryId, 'Launching Aura entry!');
+      await sendAnimatedAuraWelcome(String(chatId), chatTitle, from);
+      return;
+    }
+
+    await answerCallbackQuery(queryId);
+    return;
+  }
+
   await answerCallbackQuery(queryId);
 }
 
@@ -829,6 +1027,26 @@ export async function handleTelegramWebhookUpdate(
   const args = firstSpace === -1 ? '' : normalized.slice(firstSpace + 1).trim();
   const cmd = cmdPart.split('@')[0].toLowerCase();
   const isAdminInGroup = isAuthorizedTelegramAdmin(String(fromId), String(chatId));
+  const isOwnerOrAdmin = isAdminOrOwnerTelegramUser(String(fromId));
+
+  // Direct Owner / Admin Panel access from bot (works in BOTH private chat AND logs group)
+  if (cmd === '/owner' || cmd === '/admin' || cmd === '/panel') {
+    if (!isOwnerOrAdmin) {
+      if (chatType === 'private') {
+        await sendChatMessage(
+          chatId as number,
+          '🔒 Owner/Admin access only. Add your numeric Telegram ID to TELEGRAM_OWNER_ID or TELEGRAM_ADMIN_IDS in Render Environment.',
+        );
+      }
+      return;
+    }
+    const view = buildOwnerPanelView(String(fromId));
+    await sendChatMessage(chatId as number, view.text, {
+      inlineKeyboard: view.buttons,
+      parseMode: 'HTML',
+    });
+    return;
+  }
 
   const directGameCmds = new Map<string, { id: string; label: string }>([
     ['/ludo', { id: 'ludo', label: 'Ludo Classic' }],
@@ -872,6 +1090,7 @@ export async function handleTelegramWebhookUpdate(
       await sendGroupMessage(
         [
           '🛡 PlayArena Database & Admin Group Commands:',
+          '/owner — Open interactive Owner Panel (buttons + Mini App)',
           '/backup — Save & pin live JSON snapshot to this group',
           '/restore — Restore latest backup (or reply /restore to any .json file)',
           '/stats — Live PlayArena + Bot + Groups + Backup stats',
@@ -888,6 +1107,13 @@ export async function handleTelegramWebhookUpdate(
     }
 
     const buttons = buildGameMiniAppButtons();
+    if (isOwnerOrAdmin) {
+      const baseUrl = getPublicAppUrl();
+      buttons.push([{ text: '👑 Open Owner Panel (Bot)', callback_data: 'owner:refresh' }]);
+      if (baseUrl && baseUrl.startsWith('https://')) {
+        buttons.push([{ text: '🛡 Admin Panel Mini App', web_app: { url: `${baseUrl}?tab=admin` } }]);
+      }
+    }
     const idLines = formatTelegramIdentityBlock(from, user);
     const welcome =
       user.lang === 'hi'
@@ -899,7 +1125,7 @@ export async function handleTelegramWebhookUpdate(
             'Neeche kisi bhi button pe tap karo — Ludo, Carrom aur baaki games seedha Telegram ke andar hi open honge!',
             'Aapki Telegram Profile Picture, @username aur User ID automatic fetch ho jayegi.',
             '',
-            'Commands: /ludo · /carrom · /snakes · /connect4 · /tictactoe · /profile',
+            `Commands: /ludo · /carrom · /snakes · /connect4 · /tictactoe · /profile${isOwnerOrAdmin ? ' · /owner' : ''}`,
           ].join('\n')
         : [
             `🎲 Welcome to PlayArena, ${user.displayName}!`,
@@ -909,7 +1135,7 @@ export async function handleTelegramWebhookUpdate(
             'Tap any button below to launch Ludo, Carrom, and classic multiplayer games directly inside Telegram.',
             'Your profile picture, @username, and User ID sync automatically inside the game.',
             '',
-            'Commands: /ludo · /carrom · /snakes · /connect4 · /tictactoe · /profile',
+            `Commands: /ludo · /carrom · /snakes · /connect4 · /tictactoe · /profile${isOwnerOrAdmin ? ' · /owner' : ''}`,
           ].join('\n');
 
     if (buttons.length > 0) {
