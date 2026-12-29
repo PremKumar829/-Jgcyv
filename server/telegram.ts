@@ -365,12 +365,17 @@ export async function sendChatMessageWithId(
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
       result?: { message_id?: number };
+      description?: string;
     };
+    if (!res.ok || !data.ok) {
+      console.error('Telegram sendMessage failed:', res.status, data.description || 'unknown error');
+    }
     return {
       ok: Boolean(res.ok && data.ok),
       messageId: data.result?.message_id,
     };
-  } catch {
+  } catch (err) {
+    console.error('Telegram sendMessage network error:', err instanceof Error ? err.message : 'unknown');
     return { ok: false };
   }
 }
@@ -419,8 +424,13 @@ export async function editChatMessage(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    return res.ok;
-  } catch {
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!res.ok || !data.ok) {
+      console.error('Telegram editMessageText failed:', res.status, data.description || 'unknown error');
+    }
+    return Boolean(res.ok && data.ok);
+  } catch (err) {
+    console.error('Telegram editMessageText network error:', err instanceof Error ? err.message : 'unknown');
     return false;
   }
 }
@@ -579,3 +589,120 @@ export async function fetchTelegramUserAvatarBytes(
     return null;
   }
 }
+
+export interface TelegramBotDiagnostics {
+  ok: boolean;
+  error?: string;
+  bot?: { id: number; username?: string; firstName: string };
+  webhook?: {
+    url: string;
+    expectedUrl: string | null;
+    matchesExpected: boolean;
+    pendingUpdateCount: number;
+    allowedUpdates: string[];
+    lastErrorDate: number | null;
+    lastErrorMessage: string | null;
+    hasSecretConfigured: boolean;
+  };
+}
+
+export async function getTelegramBotDiagnostics(): Promise<TelegramBotDiagnostics> {
+  const { botToken, webhookSecret } = getTelegramEnv();
+  if (!botToken) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured.' };
+  }
+  const publicUrl = getPublicAppUrl();
+  const expectedUrl = publicUrl ? `${publicUrl}/api/telegram/webhook` : null;
+
+  try {
+    const [meRes, whRes] = await Promise.all([
+      fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`),
+      fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/getWebhookInfo`),
+    ]);
+    const meData = (await meRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: { id: number; username?: string; first_name?: string };
+    };
+    if (!meRes.ok || !meData.ok || !meData.result) {
+      return { ok: false, error: meData.description || `getMe failed (${meRes.status})` };
+    }
+    const whData = (await whRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: {
+        url?: string;
+        pending_update_count?: number;
+        allowed_updates?: string[];
+        last_error_date?: number;
+        last_error_message?: string;
+      };
+    };
+    if (!whRes.ok || !whData.ok || !whData.result) {
+      return { ok: false, error: whData.description || `getWebhookInfo failed (${whRes.status})` };
+    }
+
+    const currentUrl = whData.result.url || '';
+    return {
+      ok: true,
+      bot: {
+        id: meData.result.id,
+        username: meData.result.username,
+        firstName: meData.result.first_name || 'Bot',
+      },
+      webhook: {
+        url: currentUrl,
+        expectedUrl,
+        matchesExpected: Boolean(expectedUrl && currentUrl === expectedUrl),
+        pendingUpdateCount: whData.result.pending_update_count ?? 0,
+        allowedUpdates: Array.isArray(whData.result.allowed_updates) ? whData.result.allowed_updates : [],
+        lastErrorDate: whData.result.last_error_date ?? null,
+        lastErrorMessage: whData.result.last_error_message ?? null,
+        hasSecretConfigured: Boolean(webhookSecret),
+      },
+    };
+  } catch {
+    return { ok: false, error: 'Failed to reach Telegram Bot API.' };
+  }
+}
+
+export async function registerTelegramWebhook(): Promise<{
+  ok: boolean;
+  webhookUrl?: string;
+  error?: string;
+}> {
+  const { botToken, webhookSecret } = getTelegramEnv();
+  if (!botToken) {
+    return { ok: false, error: 'TELEGRAM_BOT_TOKEN is missing.' };
+  }
+  if (!webhookSecret) {
+    return { ok: false, error: 'TELEGRAM_WEBHOOK_SECRET is missing in environment.' };
+  }
+  const publicUrl = getPublicAppUrl();
+  if (!publicUrl || !publicUrl.startsWith('https://')) {
+    return { ok: false, error: 'APP_URL must be an HTTPS URL (e.g. https://jgcyv.onrender.com).' };
+  }
+  const webhookUrl = `${publicUrl}/api/telegram/webhook`;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: webhookUrl,
+        secret_token: webhookSecret,
+        allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_member'],
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.description || `setWebhook failed (${res.status})` };
+    }
+    return { ok: true, webhookUrl };
+  } catch {
+    return { ok: false, error: 'Failed to reach Telegram Bot API.' };
+  }
+}
+

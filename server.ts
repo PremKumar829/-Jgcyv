@@ -23,7 +23,9 @@ import {
 } from './server/payments.ts';
 import {
   fetchTelegramUserAvatarBytes,
+  getTelegramBotDiagnostics,
   getTelegramStatus,
+  registerTelegramWebhook,
   sendBackupDocumentToGroup,
   testBackupGroupConnection,
   verifyTelegramWebAppInitData,
@@ -480,6 +482,12 @@ app.post('/api/backup/send-to-group', apiLimiter, requireAuth, requireAdmin, asy
 app.post('/api/telegram/webhook', webhookLimiter, async (req, res) => {
   const secretHeader = String(req.headers['x-telegram-bot-api-secret-token'] || '');
   if (!verifyTelegramWebhookSecret(secretHeader)) {
+    const reason = !process.env.TELEGRAM_WEBHOOK_SECRET?.trim()
+      ? 'TELEGRAM_WEBHOOK_SECRET env missing'
+      : !secretHeader
+        ? 'missing x-telegram-bot-api-secret-token header'
+        : 'secret header mismatch';
+    console.warn(`Telegram webhook rejected (401): ${reason}`);
     res.status(401).json({ error: 'Invalid Telegram webhook secret.' });
     return;
   }
@@ -774,6 +782,25 @@ app.post('/api/admin/backup/test-ping', apiLimiter, requireAnyAdmin, async (_req
     return;
   }
   res.json(result);
+});
+
+app.get('/api/admin/telegram/diagnose', apiLimiter, requireAnyAdmin, async (_req, res) => {
+  const diag = await getTelegramBotDiagnostics();
+  if (!diag.ok) {
+    res.status(503).json(diag);
+    return;
+  }
+  res.json(diag);
+});
+
+app.post('/api/admin/telegram/set-webhook', apiLimiter, requireAnyAdmin, async (_req, res) => {
+  const result = await registerTelegramWebhook();
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  const diag = await getTelegramBotDiagnostics();
+  res.json({ ok: true, webhookUrl: result.webhookUrl, diagnostics: diag.ok ? diag : null });
 });
 
 app.post('/api/admin/backup/auto', apiLimiter, requireAnyAdmin, (req: AuthenticatedRequest, res) => {

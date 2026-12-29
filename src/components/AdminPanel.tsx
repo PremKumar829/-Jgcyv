@@ -187,6 +187,19 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
     previewCounts: Record<string, number>;
   } | null>(null);
   const [confirmTgRestore, setConfirmTgRestore] = useState<BackupHistoryItem | null>(null);
+  const [tgDiag, setTgDiag] = useState<{
+    bot?: { id: number; username?: string; firstName: string };
+    webhook?: {
+      url: string;
+      expectedUrl: string | null;
+      matchesExpected: boolean;
+      pendingUpdateCount: number;
+      allowedUpdates: string[];
+      lastErrorDate: number | null;
+      lastErrorMessage: string | null;
+      hasSecretConfigured: boolean;
+    };
+  } | null>(null);
 
   const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -354,6 +367,82 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
     } catch {
       showToast('err', 'Network error executing action.');
       return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDiagnoseTelegram = async () => {
+    if (!token) return;
+    setBusyAction('tg-diag');
+    try {
+      const res = await fetch('/api/admin/telegram/diagnose', {
+        headers: { 'x-admin-token': token },
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        bot?: { id: number; username?: string; firstName: string };
+        webhook?: {
+          url: string;
+          expectedUrl: string | null;
+          matchesExpected: boolean;
+          pendingUpdateCount: number;
+          allowedUpdates: string[];
+          lastErrorDate: number | null;
+          lastErrorMessage: string | null;
+          hasSecretConfigured: boolean;
+        };
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Could not inspect bot webhook.');
+        return;
+      }
+      setTgDiag({ bot: json.bot, webhook: json.webhook });
+      showToast('ok', `Checked @${json.bot?.username || json.bot?.firstName || 'bot'}`);
+    } catch {
+      showToast('err', 'Network error checking webhook.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConnectWebhook = async () => {
+    if (!token) return;
+    setBusyAction('tg-webhook');
+    try {
+      const res = await fetch('/api/admin/telegram/set-webhook', {
+        method: 'POST',
+        headers: authHeaders(token),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        webhookUrl?: string;
+        diagnostics?: {
+          bot?: { id: number; username?: string; firstName: string };
+          webhook?: {
+            url: string;
+            expectedUrl: string | null;
+            matchesExpected: boolean;
+            pendingUpdateCount: number;
+            allowedUpdates: string[];
+            lastErrorDate: number | null;
+            lastErrorMessage: string | null;
+            hasSecretConfigured: boolean;
+          };
+        } | null;
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Failed to connect webhook.');
+        return;
+      }
+      if (json.diagnostics) {
+        setTgDiag({ bot: json.diagnostics.bot, webhook: json.diagnostics.webhook });
+      }
+      showToast('ok', 'Webhook connected with secret & group updates!');
+    } catch {
+      showToast('err', 'Network error connecting webhook.');
     } finally {
       setBusyAction(null);
     }
@@ -1085,6 +1174,22 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
+                  disabled={busyAction === 'tg-diag'}
+                  onClick={handleDiagnoseTelegram}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-stone-800 hover:bg-stone-50"
+                >
+                  {busyAction === 'tg-diag' ? 'Checking…' : 'Check Bot Webhook'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction === 'tg-webhook'}
+                  onClick={handleConnectWebhook}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800"
+                >
+                  {busyAction === 'tg-webhook' ? 'Connecting…' : 'Connect Webhook'}
+                </button>
+                <button
+                  type="button"
                   disabled={busyAction === 'ping'}
                   onClick={() =>
                     runPost('ping', '/api/admin/backup/test-ping', undefined, 'Test ping delivered to database group!')
@@ -1106,6 +1211,34 @@ export function AdminPanel({ onLobbyRefresh }: AdminPanelProps) {
                 </button>
               </div>
             </div>
+
+            {tgDiag && tgDiag.bot && tgDiag.webhook && (
+              <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-stone-900">
+                    Connected Bot: {tgDiag.bot.firstName}{' '}
+                    {tgDiag.bot.username ? `(@${tgDiag.bot.username})` : ''}
+                  </span>
+                  <span
+                    className={`font-bold ${tgDiag.webhook.matchesExpected ? 'text-emerald-700' : 'text-amber-700'}`}
+                  >
+                    {tgDiag.webhook.matchesExpected ? 'Webhook Synced' : 'Webhook Mismatch / Missing'}
+                  </span>
+                </div>
+                <div className="text-stone-600 break-all">
+                  Current URL: <strong>{tgDiag.webhook.url || '(not set)'}</strong>
+                </div>
+                <div className="text-stone-600">
+                  Pending updates: <strong>{tgDiag.webhook.pendingUpdateCount}</strong> · Updates:{' '}
+                  <strong>{tgDiag.webhook.allowedUpdates.join(', ') || 'default'}</strong>
+                </div>
+                {tgDiag.webhook.lastErrorMessage && (
+                  <div className="text-red-700 font-semibold">
+                    Last Telegram Error: {tgDiag.webhook.lastErrorMessage}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
               <div className="rounded-xl bg-stone-50 border border-stone-200 p-3">
